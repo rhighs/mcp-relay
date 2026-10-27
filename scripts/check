@@ -14,7 +14,7 @@ while IFS= read -r -d '' path; do
 done < <(find . -type d \( -name target -o -name .git \) -prune -o -type f -name '*.md' -print0)
 rumdl check "${markdown[@]}"
 actionlint -shellcheck=""
-bash -n scripts/check scripts/container-check
+bash -n install.sh scripts/check scripts/container-check
 if command -v docker-compose >/dev/null; then
   docker-compose -f compose.yaml config --quiet
 else

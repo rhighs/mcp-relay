@@ -4,11 +4,13 @@ mod catalogue;
 mod cli;
 mod config;
 mod credentials;
+mod distribution;
 mod gateway;
 mod login;
 mod server;
 mod service;
 mod storage;
+mod update;
 mod upstream;
 mod vault;
 

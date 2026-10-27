@@ -100,6 +100,10 @@ fn definition_path() -> Result<PathBuf> {
     return Ok(user_home()?.join(".config/systemd/user/mcp-relay.service"));
 }
 
+pub(crate) fn is_installed_binary(binary: &Path) -> Result<bool> {
+    Ok(binary == user_home()?.join(".local/bin/mcp-relay") && definition_path()?.is_file())
+}
+
 pub(crate) fn definition(binary: &Path, home: &Path, key_file: Option<&Path>) -> Result<String> {
     let mut args = vec![
         binary.to_string_lossy().into_owned(),

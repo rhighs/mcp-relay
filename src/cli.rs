@@ -26,6 +26,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Download and verify a release, replace this binary, and restart its service.
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        version: Option<String>,
+    },
     /// Create configuration and an encrypted vault without replacing existing state.
     Init {
         #[arg(long)]
@@ -109,6 +116,17 @@ pub(crate) async fn run() -> Result<()> {
         None
     };
     match cli.command {
+        Command::Update { check, version } => {
+            crate::update::run(
+                version.as_deref(),
+                if check {
+                    crate::update::Mode::Check
+                } else {
+                    crate::update::Mode::Install
+                },
+            )
+            .await
+        }
         Command::Init { listen } => init(&home, key_file, listen).await,
         Command::Serve => crate::server::run(&home, key_file).await,
         Command::Keygen { out } => crate::vault::keygen(&out).await,

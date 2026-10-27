@@ -8,8 +8,8 @@ made.
 
 ## Automated application checks
 
-The native suite contains 29 passing tests: 13 unit/property tests, 12 acceptance
-tests, and four structural guard tests. Property tests generate arbitrary URI
+The native suite contains 34 passing tests: 16 unit/property tests, 12 acceptance
+tests, four structural guard tests, and two installer tests. Property tests generate arbitrary URI
 and ciphertext inputs as well as credential round trips.
 
 The acceptance suite uses real local rmcp HTTP servers, child stdio processes,
@@ -61,8 +61,8 @@ The machine was not rebooted. macOS login startup is configured, while physical
 reboot/login behaviour remains unexercised. Sleep suspends the daemon.
 
 The Linux systemd user-service definition is supplied but has not been installed
-on a real systemd user session here. Linux/macOS CI is configured; remote CI has
-not run because the local repository has not been pushed.
+on a real systemd user session here. Linux/macOS CI is configured; remote CI results are
+available in repository Actions; the original local checks did not establish remote results.
 
 The Linux ARM64 container built successfully. Its smoke test passed with a
 non-root daemon, separate data/key volumes, a read-only key mount, authenticated
@@ -76,3 +76,15 @@ same explicitly selected key and data directory.
 Optional MCP sampling, elicitation, tasks, subscriptions, completion, resource
 templates, and notification fan-out are excluded and not advertised. This is
 not an independent MCP conformance certification or security audit.
+
+## Release distribution
+
+The v0.2.0 installer and updater use private GitHub releases. The installer uses
+the existing gh login; the Rust updater also accepts GH_TOKEN or GITHUB_TOKEN.
+SHA-256 and declared download size are checked before atomic binary replacement.
+Tests reject corrupted, ambiguous and truncated distributions and preserve the
+previous executable. Release builds cover macOS and Linux on ARM64 and x86_64.
+
+The latest stable specification was rechecked at the official MCP latest URL:
+2026-07-28. The official Rust SDK latest release remains rmcp 3.8.0. Discovery
+and older-client negotiation remain covered by the acceptance suite.
