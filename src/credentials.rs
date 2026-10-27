@@ -1,0 +1,134 @@
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use zeroize::Zeroizing;
+
+use crate::config::{Auth, Config, Upstream};
+use crate::vault::Vault;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AuthCommand {
+    /// Authorize an OAuth server in a browser.
+    Login {
+        name: String,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        scope: Vec<String>,
+    },
+    /// Enter a bearer token using a masked prompt, never an argument.
+    Set {
+        name: String,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Delete local credentials; provider-side grants are not revoked.
+    Logout { name: String },
+}
+
+pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthCommand) -> Result<()> {
+    let vault = Vault::open(home, key_file).await?;
+    let name = match &command {
+        AuthCommand::Login { name, .. }
+        | AuthCommand::Set { name, .. }
+        | AuthCommand::Logout { name } => name,
+    };
+    let _guard = vault.lock(name).await?;
+    match command {
+        AuthCommand::Login {
+            name,
+            client_id,
+            scope,
+        } => crate::login::login(home, vault, &name, client_id, scope).await,
+        AuthCommand::Logout { name } => {
+            if !Config::load(home).await?.upstreams.contains_key(&name) {
+                bail!("unknown server {name}");
+            }
+            vault.remove(&name).await?;
+            println!("Local credential removed. Restart the relay.");
+            Ok(())
+        }
+        AuthCommand::Set { name, env, stdin } => {
+            let config = Config::load(home).await?;
+            let upstream = config.upstreams.get(&name).context("unknown server")?;
+            let binding = match upstream {
+                Upstream::Http {
+                    url,
+                    auth: Auth::Bearer,
+                } if env.is_none() => format!("{name}|{url}"),
+                Upstream::Stdio { .. } if env.is_some() => upstream.binding(&name)?,
+                _ => bail!("use bearer auth for HTTP, or --env VARIABLE for stdio"),
+            };
+            if let Some(key) = &env {
+                valid_env_name(key)?;
+            }
+            let secret = if stdin {
+                use tokio::io::AsyncReadExt;
+                let mut input = Zeroizing::new(String::new());
+                tokio::io::stdin()
+                    .take(65_537)
+                    .read_to_string(&mut input)
+                    .await?;
+                if input.len() > 65_536 {
+                    bail!("secret exceeds 64 KiB");
+                }
+                Zeroizing::new(input.trim_end_matches(['\r', '\n']).to_owned())
+            } else {
+                Zeroizing::new(
+                    tokio::task::spawn_blocking(|| rpassword::prompt_password("Secret value: "))
+                        .await??,
+                )
+            };
+            if secret.is_empty() || secret.chars().any(char::is_control) {
+                bail!("secret is empty or contains control characters");
+            }
+            if let Some(key) = env {
+                let bytes = vault.read(&name, &binding).await?;
+                let mut variables: std::collections::BTreeMap<String, String> = match bytes {
+                    Some(bytes) => serde_json::from_slice(&bytes)?,
+                    None => Default::default(),
+                };
+                variables.insert(key, secret.to_string());
+                let bytes = Zeroizing::new(serde_json::to_vec(&variables)?);
+                vault.write(&name, &binding, &bytes).await?;
+            } else {
+                vault.write(&name, &binding, secret.as_bytes()).await?;
+            }
+            println!("Credential encrypted. Restart the relay.");
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn valid_env_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || name
+            .bytes()
+            .next()
+            .is_none_or(|byte| !(byte.is_ascii_uppercase() || byte == b'_'))
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        bail!(
+            "environment name must use uppercase letters, digits and underscores, starting with a letter or underscore"
+        );
+    }
+    if [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ]
+    .contains(&name)
+    {
+        bail!("reserved runtime environment variable");
+    }
+    Ok(())
+}

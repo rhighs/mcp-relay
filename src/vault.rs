@@ -1,0 +1,225 @@
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use zeroize::Zeroizing;
+
+const MAGIC: &[u8] = b"MCPV1";
+const NONCE_LENGTH: usize = 24;
+
+#[derive(Clone)]
+pub(crate) struct Vault {
+    directory: PathBuf,
+    key: Arc<Zeroizing<[u8; 32]>>,
+}
+
+impl fmt::Debug for Vault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Vault")
+            .field("directory", &self.directory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Vault {
+    pub(crate) async fn lock(&self, name: &str) -> Result<std::fs::File> {
+        crate::config::valid_name(name)?;
+        crate::storage::lock(&self.directory.join(format!("{name}.lock"))).await
+    }
+
+    pub(crate) async fn open(home: &Path, key_file: Option<&Path>) -> Result<Self> {
+        let key = match key_file {
+            Some(path) => {
+                let bytes = Zeroizing::new(crate::storage::read_private(path).await?);
+                <[u8; 32]>::try_from(bytes.as_slice())
+                    .context("vault key must contain exactly 32 raw bytes")?
+            }
+            None => {
+                let account = home.to_string_lossy().into_owned();
+                tokio::task::spawn_blocking(move || platform_key(&account)).await??
+            }
+        };
+        Ok(Self {
+            directory: home.join("vault"),
+            key: Arc::new(Zeroizing::new(key)),
+        })
+    }
+
+    pub(crate) async fn read(
+        &self,
+        name: &str,
+        binding: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        crate::config::valid_name(name)?;
+        let path = self.directory.join(format!("{name}.enc"));
+        if !tokio::fs::try_exists(&path).await? {
+            return Ok(None);
+        }
+        let bytes = crate::storage::read_private(&path).await?;
+        Ok(Some(Zeroizing::new(self.decrypt(&bytes, binding)?)))
+    }
+
+    pub(crate) async fn write(&self, name: &str, binding: &str, plaintext: &[u8]) -> Result<()> {
+        crate::config::valid_name(name)?;
+        let encrypted = self.encrypt(plaintext, binding)?;
+        crate::storage::write_private(&self.directory.join(format!("{name}.enc")), &encrypted).await
+    }
+
+    pub(crate) async fn remove(&self, name: &str) -> Result<()> {
+        crate::config::valid_name(name)?;
+        match tokio::fs::remove_file(self.directory.join(format!("{name}.enc"))).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn encrypt(&self, plaintext: &[u8], binding: &str) -> Result<Vec<u8>> {
+        let cipher = XChaCha20Poly1305::new_from_slice(self.key.as_ref().as_ref())
+            .map_err(|_| anyhow::anyhow!("invalid vault key"))?;
+        let mut nonce = [0_u8; NONCE_LENGTH];
+        getrandom::fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
+        let encrypted = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: binding.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("vault encryption failed"))?;
+        Ok([MAGIC, &nonce, &encrypted].concat())
+    }
+
+    fn decrypt(&self, bytes: &[u8], binding: &str) -> Result<Vec<u8>> {
+        if bytes.len() < MAGIC.len() + NONCE_LENGTH + 16 || !bytes.starts_with(MAGIC) {
+            bail!("invalid encrypted vault entry");
+        }
+        let cipher = XChaCha20Poly1305::new_from_slice(self.key.as_ref().as_ref())
+            .map_err(|_| anyhow::anyhow!("invalid vault key"))?;
+        cipher.decrypt(XNonce::from_slice(&bytes[MAGIC.len()..MAGIC.len() + NONCE_LENGTH]), Payload {
+            msg: &bytes[MAGIC.len() + NONCE_LENGTH..], aad: binding.as_bytes(),
+        }).map_err(|_| anyhow::anyhow!("vault authentication failed: wrong key, changed upstream URL, or tampered entry"))
+    }
+}
+
+pub(crate) async fn keygen(path: &Path) -> Result<()> {
+    if tokio::fs::try_exists(path).await? {
+        bail!("key file already exists; refusing to overwrite");
+    }
+    let mut key = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(key.as_mut())
+        .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
+    crate::storage::write_private(path, key.as_ref()).await
+}
+
+#[cfg(target_os = "macos")]
+fn platform_key(account: &str) -> Result<[u8; 32]> {
+    let entry = keyring::Entry::new("to.superaligned.mcp-relay.vault", account)?;
+    match entry.get_secret() {
+        Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).context("invalid Keychain vault key"),
+        Err(keyring::Error::NoEntry) => {
+            let mut key = [0_u8; 32];
+            getrandom::fill(&mut key)
+                .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
+            entry.set_secret(&key)?;
+            Ok(key)
+        }
+        Err(error) => Err(error).context("unlock macOS Keychain to access the vault"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_key(_account: &str) -> Result<[u8; 32]> {
+    bail!("set --vault-key-file or MCP_RELAY_VAULT_KEY_FILE to a separately mounted 32-byte secret")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::{any, proptest};
+
+    fn vault(key: u8) -> Vault {
+        Vault {
+            directory: PathBuf::new(),
+            key: Arc::new(Zeroizing::new([key; 32])),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn encrypted_round_trip(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
+            let vault = vault(42);
+            let ciphertext = vault.encrypt(&bytes, "vercel|https://mcp.vercel.com").unwrap();
+            proptest::prop_assert_eq!(vault.decrypt(&ciphertext, "vercel|https://mcp.vercel.com").unwrap(), bytes);
+        }
+
+        #[test]
+        fn untrusted_ciphertext_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = vault(42).decrypt(&bytes, "binding");
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_key_changed_binding_and_tampering() {
+        let vault = vault(42);
+        let mut ciphertext = vault.encrypt(b"test-secret-value", "name|url").unwrap();
+        assert!(
+            super::tests::vault(43)
+                .decrypt(&ciphertext, "name|url")
+                .is_err()
+        );
+        assert!(vault.decrypt(&ciphertext, "other|url").is_err());
+        assert_ne!(
+            ciphertext,
+            vault.encrypt(b"test-secret-value", "name|url").unwrap()
+        );
+        let last = ciphertext.len() - 1;
+        ciphertext[last] ^= 1;
+        assert!(vault.decrypt(&ciphertext, "name|url").is_err());
+    }
+
+    #[tokio::test]
+    async fn credentials_survive_reopening_without_plaintext_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("key");
+        keygen(&key_path).await.unwrap();
+        let vault = Vault::open(directory.path(), Some(&key_path))
+            .await
+            .unwrap();
+        vault
+            .write("test", "url", b"very-secret-token")
+            .await
+            .unwrap();
+        let stored = tokio::fs::read(directory.path().join("vault/test.enc"))
+            .await
+            .unwrap();
+        assert!(
+            !stored
+                .windows(17)
+                .any(|bytes| bytes == b"very-secret-token")
+        );
+        drop(vault);
+        let reopened = Vault::open(directory.path(), Some(&key_path))
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .read("test", "url")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"very-secret-token"
+        );
+        reopened.remove("test").await.unwrap();
+        reopened.remove("test").await.unwrap();
+        assert!(reopened.read("test", "url").await.unwrap().is_none());
+        assert!(keygen(&key_path).await.is_err());
+    }
+}

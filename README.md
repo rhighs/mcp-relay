@@ -1,0 +1,172 @@
+# mcp-relay
+
+A Rust CLI and local MCP daemon. Configure upstream servers and authenticate once
+in the relay. Point agents and SDKs at `http://127.0.0.1:7811/mcp`.
+
+There is no dashboard, database service, or hosted control plane. The official
+[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) crate owns protocol
+negotiation, transport, OAuth, and cancellation. The application targets MCP
+`2026-07-28` and negotiates older supported revisions.
+
+## Native setup
+
+```sh
+cargo install --path . --locked
+mcp-relay init
+mcp-relay add vercel --url https://mcp.vercel.com --auth oauth
+mcp-relay auth login vercel
+mcp-relay service install
+mcp-relay doctor
+```
+
+On macOS the service uses launchd: it starts when you log in after a reboot and
+restarts after a crash. The vault master key is stored in macOS Keychain. It does
+not run before login or while the Mac is asleep.
+
+Linux uses a systemd user service and requires a separate master-key file. To run
+before login, enable user lingering using your system's administrator workflow.
+
+```sh
+mcp-relay keygen --out /private/location/relay.key
+export MCP_RELAY_VAULT_KEY_FILE=/private/location/relay.key
+mcp-relay init
+mcp-relay service install
+```
+
+`serve` runs in the foreground. `service restart` applies configuration and login
+changes. `service uninstall` removes the service and retains configuration and
+credentials. Restart only when clients are idle; interrupted calls are not replayed.
+
+## Manage servers
+
+```sh
+mcp-relay add namecheap --url https://mcp.namecheap.com/mcp --auth oauth
+mcp-relay auth login namecheap
+mcp-relay add endurance --url https://end.superaligned.to/api/mcp --auth bearer
+mcp-relay auth set endurance
+mcp-relay add local --command /absolute/path/to/mcp-server -- --some-argument
+mcp-relay auth set local --env PROVIDER_API_KEY
+mcp-relay list
+mcp-relay remove local
+```
+
+Secret entry is masked. For automation, use `auth set NAME --stdin` to read from
+a pipe or secret manager. Secrets are not accepted as command arguments. Stdio
+servers inherit only `PATH`, `HOME`, `TMPDIR`, and `LANG`, plus their own encrypted
+environment entries. Their runtime must be installed on the machine or in a
+derived container image. Use absolute executable paths for background services.
+
+OAuth supports provider discovery, dynamic client registration, PKCE, state and
+issuer validation, encrypted persistence, and automatic refresh through rmcp.
+Use `--client-id` for a provider with pre-registration and `--scope` to specify
+scopes. Provider grants belong to the relay; existing harness logins are separate.
+`auth logout NAME` deletes local credentials, not the provider's authorization.
+Revoke the provider grant in its account settings when necessary.
+
+## Connect clients and SDKs
+
+Run `mcp-relay client-config` for a Codex configuration entry. It uses an
+`http_headers_helper` that obtains the local bearer from the vault; no token is
+embedded in the harness config. Keep the binary at the displayed absolute path.
+The helper includes the selected home and optional master-key-file path.
+
+Any MCP SDK with Streamable HTTP can use `/mcp` and an `Authorization: Bearer …`
+header. Trusted client bootstrap code can run `mcp-relay credential-header` and
+parse its JSON in memory. That command deliberately emits a credential: do not
+log its output or put it in source control. Clients without HTTP support need a
+transport adapter; the daemon itself exposes HTTP only.
+
+Tools and prompts are namespaced: `vercel__list_teams`, `endurance__ticket_get`.
+Resources receive reversible `mcp-relay://SERVER/?uri=…` identifiers. Each client
+retains its own approval policy. Possession of the local bearer grants access to
+all configured upstreams; this is a single-user gateway, not a tenant boundary.
+
+## Encrypted vault
+
+Default state: `~/.config/mcp-relay`, overridable with `--home` or
+`MCP_RELAY_HOME`. Config contains server addresses, authentication mode, and
+process arguments. Never put credentials in URLs or process arguments.
+
+Vault entries use RustCrypto XChaCha20-Poly1305 with fresh cryptographically
+random nonces. Authenticated associated data binds credentials to the upstream
+name and address or command. Files are replaced atomically with owner-only
+permissions. Cross-process locks coordinate configuration changes and OAuth
+refresh. The local relay bearer is encrypted too.
+
+macOS stores the 256-bit master key separately in Keychain. Containers and Linux
+read a 32-byte owner-only key file selected by `--vault-key-file` or
+`MCP_RELAY_VAULT_KEY_FILE`. Keep that key outside the data directory and backups
+of the ciphertext. Losing the key requires reauthorizing servers. This protects
+stored credentials; it does not isolate secrets from an already compromised
+user account, process memory inspection, or an authorized upstream server.
+
+## Container setup
+
+Build locally and initialize the two separate Docker volumes:
+
+```sh
+docker build -t mcp-relay:local .
+docker compose run --rm init
+docker compose up -d
+docker compose exec relay status
+```
+
+The one-shot init container creates the master key only when absent, initializes
+state, and assigns both volumes to UID 1000. The daemon then runs as that
+unprivileged user with a read-only root filesystem, dropped capabilities, and a
+read-only key volume separate from its data volume. This avoids host UID mapping
+differences on Docker Desktop and Colima. The key volume contains a plaintext
+owner-only master key; it is not an encrypted external secret manager. Back it
+up separately from data, and treat access to the Docker daemon as privileged.
+
+The host publishes the port only on loopback. `unless-stopped` restarts the
+container with Docker; Docker itself must start after reboot. On macOS, native
+launchd mode avoids depending on a container VM. Choose one deployment mode for
+the default port, or set `MCP_RELAY_PORT` for a different container host port.
+
+Bearer and stdio credentials can be configured through `docker compose run --rm
+relay auth set …`. Browser OAuth is intended to run natively: container loopback
+callbacks do not reach the host browser. For container browser credentials,
+prepare state with the native CLI using an explicit key file, then copy that
+state and key into their separate volumes. Do not share one state directory
+between simultaneously running daemons. Container root and anyone with Docker
+administration access can access the mounted key and runtime credentials.
+
+## Supported protocol surface
+
+HTTP and stdio upstreams; tools/list and tools/call; prompts/list and prompts/get;
+static resources/list and resources/read. Upstream pagination is collected with
+item and page bounds. An unavailable upstream is omitted from catalogues, with
+diagnostics in the log; direct calls surface an error. Calls are never
+automatically retried by the relay.
+
+Sampling, elicitation, tasks, subscriptions, completion, resource templates, and
+notification fan-out are not exposed. Their capabilities are not advertised.
+Use direct connections for servers that require those features. This is a
+tested protocol subset, not a claim of implementing every optional MCP feature.
+
+Requests require the relay bearer. Origin-bearing requests and unexpected Host
+headers are rejected. Browser SDK access is intentionally unsupported. The
+default limits are 32 active operations, 60 seconds per operation, a 1 MiB HTTP
+request body, 64 upstreams, and bounded catalogue sizes. These are reliability
+limits, not measured throughput claims.
+
+## Verify
+
+```sh
+cargo install cargo-deny --version 0.19.0 --locked
+cargo install rumdl --version 0.1.42 --locked
+go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+export PATH="$(go env GOPATH)/bin:$PATH"
+scripts/check
+docker build -t mcp-relay:local .
+scripts/container-check
+```
+
+The gate follows the Rust, code-style, and engineering-practices standards in
+[`superaligned-to/guidelines`](https://github.com/superaligned-to/guidelines).
+It checks formatting, Clippy, default/minimal feature builds, real HTTP/stdio
+acceptance, property tests, structural guards, documentation, licences, and
+dependency advisories. CI uses the same gate on Linux and macOS and a separate
+container smoke lane. See [validation](docs/validation.md) for tested and unverified
+platform behaviour.

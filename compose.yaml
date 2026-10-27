@@ -1,0 +1,38 @@
+services:
+  init:
+    build: .
+    image: mcp-relay:local
+    profiles: [setup]
+    user: "0:0"
+    entrypoint: [/bin/sh, -eu, -c]
+    command:
+      - |
+        if [ ! -f /keys/vault-key ]; then mcp-relay keygen --out /keys/vault-key; fi
+        mcp-relay --vault-key-file /keys/vault-key init --listen 0.0.0.0:7811
+        chown -R 1000:1000 /data /keys
+    volumes:
+      - relay-data:/data
+      - relay-keys:/keys
+  relay:
+    build: .
+    image: mcp-relay:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MCP_RELAY_PORT:-7811}:7811"
+    volumes:
+      - relay-data:/data
+      - relay-keys:/run/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
+    mem_limit: 256m
+    pids_limit: 128
+
+volumes:
+  relay-data:
+  relay-keys:

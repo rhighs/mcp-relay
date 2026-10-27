@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo fmt --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo check --locked --no-default-features
+cargo build --locked --examples
+cargo test --locked --all-targets --all-features
+cargo test --locked --no-default-features
+RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --document-private-items
+markdown=()
+while IFS= read -r -d '' path; do
+  markdown+=("$path")
+done < <(find . -type d \( -name target -o -name .git \) -prune -o -type f -name '*.md' -print0)
+rumdl check "${markdown[@]}"
+actionlint -shellcheck=""
+bash -n scripts/check scripts/container-check
+if command -v docker-compose >/dev/null; then
+  docker-compose -f compose.yaml config --quiet
+else
+  docker compose -f compose.yaml config --quiet
+fi
+cargo deny --locked check

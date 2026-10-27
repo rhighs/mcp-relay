@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+container="mcp-relay-check-$$"
+data_volume="$container-data"
+key_volume="$container-key"
+trap 'docker rm -f "$container" >/dev/null 2>&1 || true; docker volume rm "$data_volume" "$key_volume" >/dev/null 2>&1 || true' EXIT
+docker volume create "$data_volume" >/dev/null
+docker volume create "$key_volume" >/dev/null
+docker run --rm --user 0:0 -v "$data_volume:/data" -v "$key_volume:/keys" \
+  --entrypoint /bin/sh mcp-relay:local -eu -c \
+  'mcp-relay keygen --out /keys/vault-key; mcp-relay --vault-key-file /keys/vault-key init --listen 0.0.0.0:7811; chown -R 1000:1000 /data /keys'
+docker run -d --name "$container" --restart unless-stopped \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --tmpfs /tmp:rw,size=16m -v "$data_volume:/data" -v "$key_volume:/run/secrets:ro" \
+  -p 127.0.0.1::7811 mcp-relay:local >/dev/null
+for attempt in $(seq 1 30); do
+  if docker exec "$container" mcp-relay status; then break; fi
+  if [ "$attempt" = 30 ]; then docker logs "$container"; exit 1; fi
+  sleep 1
+done
+docker restart "$container" >/dev/null
+for attempt in $(seq 1 30); do
+  if docker exec "$container" mcp-relay status; then break; fi
+  if [ "$attempt" = 30 ]; then docker logs "$container"; exit 1; fi
+  sleep 1
+done
+test "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$container")" = unless-stopped
+printf 'Container health, encrypted vault persistence, restart policy, and restart passed.\n'

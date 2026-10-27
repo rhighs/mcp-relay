@@ -1,0 +1,139 @@
+//! Mechanical repository boundaries and tests of the guards themselves.
+
+use std::path::{Path, PathBuf};
+
+const MODULE_LINES: usize = 400;
+
+// Protocol, HTTP, CLI, encryption, secure storage, async ownership, and diagnostics
+// need distinct reviewed crates; replacing them with home-grown code was rejected.
+const RUNTIME_DEPENDENCIES: usize = 24;
+
+fn module_size(text: &str) -> Result<(), &'static str> {
+    if text.lines().count() > MODULE_LINES {
+        return Err("GEN-EP-006: module exceeds 400 lines");
+    }
+    Ok(())
+}
+
+fn dependency_count(manifest: &toml::Value) -> Result<(), &'static str> {
+    let base = manifest
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .ok_or("dependencies must be declared")?
+        .len();
+    let target = manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .map(|targets| {
+            targets
+                .values()
+                .map(|target| {
+                    target
+                        .get("dependencies")
+                        .and_then(toml::Value::as_table)
+                        .map_or(0, toml::Table::len)
+                })
+                .sum::<usize>()
+        })
+        .unwrap_or_default();
+    if base + target > RUNTIME_DEPENDENCIES {
+        return Err("GEN-EP-008: runtime dependency ceiling exceeded");
+    }
+    Ok(())
+}
+
+fn gate(text: &str) -> Result<(), String> {
+    for required in [
+        "cargo fmt --check",
+        "cargo clippy",
+        "cargo check",
+        "cargo build",
+        "cargo test",
+        "cargo doc",
+        "cargo deny",
+    ] {
+        if !text
+            .lines()
+            .any(|line| !line.trim_start().starts_with('#') && line.contains(required))
+        {
+            return Err(format!("GEN-EP-010: gate is missing {required}"));
+        }
+    }
+    if text.contains("|| true") {
+        return Err("gate cannot silently ignore failures".into());
+    }
+    Ok(())
+}
+
+fn sources(directory: &Path) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    for entry in std::fs::read_dir(directory).expect("source directory is readable") {
+        let path = entry.expect("directory entry is readable").path();
+        if path.is_dir() {
+            result.extend(sources(&path));
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            result.push(path);
+        }
+    }
+    result
+}
+
+#[test]
+fn repository_invariants_are_present_and_valid() {
+    assert_eq!(MODULE_LINES, 400);
+    assert_eq!(RUNTIME_DEPENDENCIES, 24);
+    for directory in ["src", "tests", "examples"] {
+        let files = sources(Path::new(directory));
+        assert!(
+            !files.is_empty(),
+            "the source guard must not silently inspect nothing"
+        );
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("Rust source is readable");
+            assert!(
+                module_size(&text).is_ok(),
+                "{} exceeds the module ceiling",
+                path.display()
+            );
+        }
+    }
+    let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+    assert!(dependency_count(&manifest).is_ok());
+    assert!(gate(include_str!("../scripts/check")).is_ok());
+    assert!(Path::new("Cargo.lock").is_file());
+    assert!(Path::new("rust-toolchain.toml").is_file());
+    assert!(Path::new(".github/workflows/check.yaml").is_file());
+}
+
+#[test]
+fn module_guard_enforces_both_sides_of_the_boundary() {
+    assert!(module_size(&"line\n".repeat(MODULE_LINES)).is_ok());
+    assert!(module_size(&"line\n".repeat(MODULE_LINES + 1)).is_err());
+}
+
+#[test]
+fn dependency_guard_rejects_over_budget_and_missing_manifests() {
+    let table = (0..RUNTIME_DEPENDENCIES)
+        .map(|index| (format!("crate-{index}"), toml::Value::String("1".into())))
+        .collect::<toml::Table>();
+    let mut manifest = toml::Value::Table(toml::Table::from_iter([(
+        "dependencies".into(),
+        toml::Value::Table(table),
+    )]));
+    assert!(dependency_count(&manifest).is_ok());
+    manifest["dependencies"]
+        .as_table_mut()
+        .unwrap()
+        .insert("extra".into(), toml::Value::String("1".into()));
+    assert!(dependency_count(&manifest).is_err());
+    assert!(dependency_count(&toml::Value::Table(toml::Table::new())).is_err());
+}
+
+#[test]
+fn missing_commented_or_ignored_gate_steps_are_rejected() {
+    let valid = include_str!("../scripts/check");
+    assert!(gate(valid).is_ok());
+    assert!(gate("").is_err());
+    assert!(gate(&valid.replace("cargo deny", "# cargo deny")).is_err());
+    assert!(gate(&format!("{valid}\ntrue || true")).is_err());
+}

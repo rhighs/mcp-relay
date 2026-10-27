@@ -1,0 +1,144 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::transport::auth::{AuthClient, AuthorizationManager};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::{ClientLifecycleMode, ClientServiceExt};
+use tokio::sync::Mutex;
+
+use crate::config::{Auth, Upstream};
+use crate::storage::Credentials;
+
+#[derive(Debug)]
+pub(crate) struct Connection {
+    config: Upstream,
+    running: Mutex<Option<RunningService<RoleClient, rmcp::model::ClientConfig>>>,
+}
+
+impl Connection {
+    pub(crate) fn new(config: Upstream) -> Self {
+        Self {
+            config,
+            running: Mutex::new(None),
+        }
+    }
+
+    pub(crate) async fn peer(
+        &self,
+        vault: &crate::vault::Vault,
+        name: &str,
+    ) -> Result<Peer<RoleClient>> {
+        let mut running = self.running.lock().await;
+        if let Some(client) = running.as_ref().filter(|client| !client.is_closed()) {
+            return Ok(client.peer().clone());
+        }
+        if let Some(old) = running.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), old.cancel()).await;
+        }
+        let client = connect(&self.config, vault, name)
+            .await
+            .with_context(|| format!("connect upstream {name}"))?;
+        client
+            .peer()
+            .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
+            .await;
+        let peer = client.peer().clone();
+        *running = Some(client);
+        Ok(peer)
+    }
+
+    pub(crate) async fn close(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            if let Some(client) = self.running.lock().await.take() {
+                let _ = client.cancel().await;
+            }
+        })
+        .await;
+    }
+}
+
+pub(crate) async fn connect(
+    config: &Upstream,
+    vault: &crate::vault::Vault,
+    name: &str,
+) -> Result<RunningService<RoleClient, rmcp::model::ClientConfig>> {
+    match config {
+        Upstream::Stdio { command, args } => {
+            let mut process = tokio::process::Command::new(command);
+            process
+                .args(args)
+                .kill_on_drop(true)
+                .stderr(std::process::Stdio::null())
+                .env_clear();
+            for key in ["PATH", "HOME", "TMPDIR", "LANG"] {
+                if let Some(value) = std::env::var_os(key) {
+                    process.env(key, value);
+                }
+            }
+            if let Some(bytes) = vault.read(name, &config.binding(name)?).await? {
+                let variables: std::collections::BTreeMap<String, String> =
+                    serde_json::from_slice(&bytes)?;
+                for (key, value) in variables {
+                    crate::credentials::valid_env_name(&key)?;
+                    process.env(key, value);
+                }
+            }
+            let transport = TokioChildProcess::new(process)?;
+            Ok(client_config()
+                .serve_with_lifecycle(transport, lifecycle())
+                .await?)
+        }
+        Upstream::Http { url, auth } => {
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            let mut transport = StreamableHttpClientTransportConfig::with_uri(url.clone());
+            if *auth == Auth::Bearer {
+                let bytes = vault
+                    .read(name, &format!("{name}|{url}"))
+                    .await?
+                    .context("missing bearer credential; run auth set")?;
+                let token = std::str::from_utf8(&bytes)?.trim();
+                if token.is_empty() || token.chars().any(char::is_control) {
+                    bail!("invalid bearer credential");
+                }
+                transport.auth_header = Some(token.to_owned());
+            }
+            let mut authorization = AuthorizationManager::new(url).await?;
+            authorization.set_credential_store(Credentials::new(vault.clone(), name, url));
+            if *auth == Auth::Oauth {
+                if !authorization.initialize_from_store().await? {
+                    bail!("run auth login for {name}");
+                }
+                let client = AuthClient::new(http, authorization);
+                let transport = StreamableHttpClientTransport::with_client(client, transport);
+                return Ok(client_config()
+                    .serve_with_lifecycle(transport, lifecycle())
+                    .await?);
+            }
+            Ok(client_config()
+                .serve_with_lifecycle(
+                    StreamableHttpClientTransport::with_client(http, transport),
+                    lifecycle(),
+                )
+                .await?)
+        }
+    }
+}
+
+pub(crate) type Connections = std::collections::BTreeMap<String, Arc<Connection>>;
+
+fn client_config() -> rmcp::model::ClientConfig {
+    rmcp::model::ClientConfig::default()
+        .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
+}
+
+fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(rmcp::model::ProtocolVersion::V_2025_11_25),
+    }
+}

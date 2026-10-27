@@ -1,0 +1,127 @@
+use std::future::IntoFuture;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Config;
+use crate::gateway::Gateway;
+
+pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
+    let config = Config::load(home).await?;
+    let vault = crate::vault::Vault::open(home, key_file).await?;
+    let token = String::from_utf8(crate::cli::access_token(&vault).await?.to_vec())?;
+    let gateway = Gateway::new(&config, vault);
+    let shutdown = CancellationToken::new();
+    let service = StreamableHttpService::new(
+        {
+            let gateway = gateway.clone();
+            move || Ok(gateway.clone())
+        },
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default()
+            .with_cancellation_token(shutdown.child_token())
+            .with_max_request_body_bytes(1024 * 1024)
+            .with_json_response(true)
+            .with_legacy_session_mode(false),
+    );
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .route("/health", axum::routing::get(|| async { "ok" }))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            Arc::<str>::from(token),
+            authorize,
+        ));
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .context("bind listener")?;
+    tracing::info!(address = %listener.local_addr()?, "relay listening");
+    let stopped = shutdown.clone();
+    let server = axum::serve(listener, router)
+        .with_graceful_shutdown(async move { stopped.cancelled().await })
+        .into_future();
+    tokio::pin!(server);
+    let result = tokio::select! {
+        result = &mut server => result,
+        () = signal() => {
+            shutdown.cancel();
+            match tokio::time::timeout(Duration::from_secs(10), &mut server).await {
+                Ok(result) => result,
+                Err(_) => { tracing::warn!("forced HTTP shutdown after grace period"); Ok(()) }
+            }
+        }
+    };
+    shutdown.cancel();
+    gateway.close().await;
+    result.context("serve HTTP")
+}
+
+async fn signal() {
+    #[cfg(unix)]
+    {
+        let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+        if let Ok(mut terminate) = terminate {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+    if request.headers().contains_key("origin") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let host = request
+        .headers()
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let host_allowed = host == "localhost"
+        || host.starts_with("localhost:")
+        || host == "127.0.0.1"
+        || host.starts_with("127.0.0.1:")
+        || host == "[::1]"
+        || host.starts_with("[::1]:");
+    if !host_allowed {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let supplied = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if !supplied.is_some_and(|supplied| token_matches(token.trim().as_bytes(), supplied.as_bytes()))
+    {
+        return (StatusCode::UNAUTHORIZED, [("www-authenticate", "Bearer")]).into_response();
+    }
+    next.run(request).await
+}
+
+fn token_matches(expected: &[u8], supplied: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    expected.ct_eq(supplied).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_comparison_rejects_prefix_and_empty() {
+        assert!(token_matches(b"secret", b"secret"));
+        for invalid in [b"".as_slice(), b"secre", b"secret-extra", b"Secret"] {
+            assert!(!token_matches(b"secret", invalid));
+        }
+    }
+}
