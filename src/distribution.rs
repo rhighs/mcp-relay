@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
 const API: &str = "https://api.github.com/repos/superaligned-to/mcp-relay";
+
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +50,7 @@ impl Github {
             .timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()?;
+
         Ok(Self {
             client,
             token,
@@ -64,11 +66,13 @@ impl Github {
             }
             None => "releases/latest".into(),
         };
+
         let response = self.request(&path, "application/vnd.github+json").await?;
         let bytes = bounded_body(response, 1024 * 1024).await?;
         let release: Release =
             serde_json::from_slice(&bytes).context("invalid GitHub release metadata")?;
         parse_version(&release.tag_name)?;
+
         Ok(release)
     }
 
@@ -82,6 +86,7 @@ impl Github {
         if binary.size == 0 || binary.size > MAX_BINARY_BYTES {
             bail!("release binary exceeds the download limit");
         }
+
         let checksums = release.asset("checksums.txt")?;
         let response = self
             .request(
@@ -91,12 +96,14 @@ impl Github {
             .await?;
         let manifest = bounded_body(response, 16 * 1024).await?;
         let expected = checksum(std::str::from_utf8(&manifest)?, asset_name)?;
+
         let response = self
             .request(
                 &format!("releases/assets/{}", binary.id),
                 "application/octet-stream",
             )
             .await?;
+
         install_response(response, &expected, binary.size, destination).await
     }
 
@@ -105,20 +112,24 @@ impl Github {
             .client
             .get(format!("{}/{path}", self.base))
             .header("accept", accept);
+
         if let Some(token) = &self.token {
             request = request.bearer_auth(token.as_str());
         }
+
         let response = request
             .send()
             .await
             .map_err(reqwest::Error::without_url)
             .context("GitHub release request failed")?;
+
         if !response.status().is_success() {
             bail!(
                 "GitHub returned {}; for private releases, run gh auth login or set GH_TOKEN",
                 response.status()
             );
         }
+
         Ok(response)
     }
 }
@@ -130,9 +141,11 @@ impl Release {
             .iter()
             .filter(|asset| asset.name == name)
             .collect();
+
         if matches.len() != 1 {
             bail!("release must contain exactly one {name} asset");
         }
+
         Ok(matches[0])
     }
 }

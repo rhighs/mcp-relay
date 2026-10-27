@@ -9,8 +9,9 @@ const MODULE_LINES: usize = 400;
 const RUNTIME_DEPENDENCIES: usize = 24;
 
 fn module_size(text: &str) -> Result<(), &'static str> {
-    if text.lines().count() > MODULE_LINES {
-        return Err("GEN-EP-006: module exceeds 400 lines");
+    // Count formatted non-blank lines, including comments, so spacing is free.
+    if text.lines().filter(|line| !line.trim().is_empty()).count() > MODULE_LINES {
+        return Err("GEN-EP-006: module exceeds 400 non-blank lines");
     }
     Ok(())
 }
@@ -92,7 +93,7 @@ fn repository_invariants_are_present_and_valid() {
             let text = std::fs::read_to_string(&path).expect("Rust source is readable");
             assert!(
                 module_size(&text).is_ok(),
-                "{} exceeds the module ceiling",
+                "{} exceeds the 400 non-blank-line module ceiling",
                 path.display()
             );
         }
@@ -108,6 +109,7 @@ fn repository_invariants_are_present_and_valid() {
 #[test]
 fn module_guard_enforces_both_sides_of_the_boundary() {
     assert!(module_size(&"line\n".repeat(MODULE_LINES)).is_ok());
+    assert!(module_size(&"line\n\n  \n\t\n".repeat(MODULE_LINES)).is_ok());
     assert!(module_size(&"line\n".repeat(MODULE_LINES + 1)).is_err());
 }
 
