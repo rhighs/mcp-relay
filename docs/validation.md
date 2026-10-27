@@ -86,6 +86,13 @@ SHA-256 and declared download size are checked before atomic binary replacement.
 Tests reject corrupted, ambiguous and truncated distributions and preserve the
 previous executable. Release builds cover macOS and Linux on ARM64 and x86_64.
 
+All four v0.2.0 binaries compiled locally. The macOS and Linux ARM64 binaries
+passed version smoke checks. macOS x86_64 execution requires Rosetta on this
+host and was not exercised; Linux x86_64 execution and live private-release
+installation/update checks were skipped at the user's request. The existing
+native service remains on v0.1.0 because Keychain denied the new binary access
+to the vault. Upgrading the running service requires local Keychain approval.
+
 The latest stable specification was rechecked at the official MCP latest URL:
 2026-07-28. The official Rust SDK latest release remains rmcp 3.8.0. Discovery
 and older-client negotiation remain covered by the acceptance suite.
