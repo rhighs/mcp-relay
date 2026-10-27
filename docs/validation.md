@@ -61,8 +61,9 @@ The machine was not rebooted. macOS login startup is configured, while physical
 reboot/login behaviour remains unexercised. Sleep suspends the daemon.
 
 The Linux systemd user-service definition is supplied but has not been installed
-on a real systemd user session here. Linux/macOS CI is configured; remote CI results are
-available in repository Actions; the original local checks did not establish remote results.
+on a real systemd user session here. Linux/macOS CI is configured, but the
+organization disables Actions for this repository. No remote CI success is
+claimed; release binaries are built locally.
 
 The Linux ARM64 container built successfully. Its smoke test passed with a
 non-root daemon, separate data/key volumes, a read-only key mount, authenticated
