@@ -16,13 +16,13 @@ recovers after a crash. No telemetry. Apache-2.0.
 This repository is private for now. Sign in with `gh auth login`, then:
 
 ```sh
-gh api repos/superaligned-to/mcp-relay/contents/install.sh -H 'Accept: application/vnd.github.raw+json' | bash
+gh api repos/rhighs/mcp-relay/contents/install.sh -H 'Accept: application/vnd.github.raw+json' | bash
 ```
 
 The authenticated curl equivalent keeps your token out of command arguments:
 
 ```sh
-gh auth token | sed 's/^/Authorization: Bearer /' | curl -fsSL -H @- -H 'Accept: application/vnd.github.raw+json' https://api.github.com/repos/superaligned-to/mcp-relay/contents/install.sh | bash
+gh auth token | sed 's/^/Authorization: Bearer /' | curl -fsSL -H @- -H 'Accept: application/vnd.github.raw+json' https://api.github.com/repos/rhighs/mcp-relay/contents/install.sh | bash
 ```
 
 ```sh

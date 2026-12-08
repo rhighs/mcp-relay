@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
-const API: &str = "https://api.github.com/repos/superaligned-to/mcp-relay";
+const API: &str = "https://api.github.com/repos/rhighs/mcp-relay";
 
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 

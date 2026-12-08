@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repository=superaligned-to/mcp-relay
+repository=rhighs/mcp-relay
 install_dir=${MCP_RELAY_INSTALL_DIR:-${HOME:?HOME must be set}/.local/bin}
 version=${MCP_RELAY_VERSION:-latest}
 
