@@ -36,6 +36,7 @@ case "${os_name}/${arch_name}" in
     ;;
   *)
     echo "mcp-relay's installer supports darwin-arm64, darwin-x86_64, linux-x86_64 and linux-arm64. Detected: ${os_name} ${arch_name}." >&2
+    echo "On Windows, run in PowerShell: irm https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.ps1 | iex" >&2
     echo "Build from a checkout instead: cargo install --git ${REPO_URL} --locked" >&2
     exit 1
     ;;

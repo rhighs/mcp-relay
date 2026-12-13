@@ -11,7 +11,7 @@
   <a href="https://github.com/rhighs/mcp-relay/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/rhighs/mcp-relay"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Rust 1.93+" src="https://img.shields.io/badge/rust-1.93%2B-orange">
-  <img alt="macOS and Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey">
+  <img alt="macOS, Linux and Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey">
 </p>
 
 <p align="center">
@@ -29,9 +29,16 @@
 curl -fsSL https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.sh | sh
 ```
 
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.ps1 | iex
+```
+
 The installer downloads the release binary for your platform, checks its SHA-256 checksum, and
-installs it to `~/.local/bin`. On macOS it also creates the vault and starts the background
-service. Update with `mcp-relay update`.
+installs it to `~/.local/bin` (`%LOCALAPPDATA%\Programs\mcp-relay` on Windows, added to your user
+`PATH`). On macOS and Windows it also creates the vault and starts the background service. Update
+with `mcp-relay update`.
 
 > [!NOTE]
 > Linux keeps the vault key in a separate file. Create it before setup:
@@ -49,7 +56,10 @@ service. Update with `mcp-relay update`.
 | --- | --- |
 | `MCP_RELAY_NO_PROMPT=1` | install the binary only, skip setup |
 | `MCP_RELAY_VERSION=v0.3.0` | install a specific release |
-| `MCP_RELAY_INSTALL_DIR=DIR` | install somewhere other than `~/.local/bin` |
+| `MCP_RELAY_INSTALL_DIR=DIR` | install somewhere other than the default directory |
+| `MCP_RELAY_NO_MODIFY_PATH=1` | Windows only: leave the user `PATH` unchanged |
+
+In PowerShell, set them first, for example `$env:MCP_RELAY_NO_PROMPT = '1'`.
 
 From a checkout:
 
@@ -71,6 +81,11 @@ docker compose exec relay status
 The container runs as an unprivileged user on a read-only filesystem and publishes the port on
 loopback only. Browser OAuth logins need the native CLI, because the container cannot receive the
 browser callback.
+
+On Windows, the background service is a per-user Task Scheduler task named `mcp-relay` that starts
+at logon and restarts within a minute after a crash; it needs no administrator rights. Its log is
+`service.log` in the relay home, `%LOCALAPPDATA%\mcp-relay`. If you use `--vault-key-file`, keep the
+key file inside your user profile.
 
 </details>
 
@@ -98,8 +113,14 @@ mcp-relay doctor
 ```
 
 HTTP servers use OAuth or a bearer token. Local servers run as a command, with secrets passed as
-environment variables via `auth set NAME --env VAR`. Use `mcp-relay list` and
-`mcp-relay remove NAME` to manage them.
+environment variables via `auth set NAME --env VAR`. On Windows, a bare command is looked up
+through `PATH` and `PATHEXT`, so `.cmd` shims work:
+
+```powershell
+mcp-relay add files --command npx -- -y @modelcontextprotocol/server-filesystem C:\Users\me\notes
+```
+
+Use `mcp-relay list` and `mcp-relay remove NAME` to manage servers.
 
 > [!TIP]
 > Secret prompts are masked. In scripts, pipe the secret in with `auth set NAME --stdin`.
@@ -113,6 +134,8 @@ mcp-relay client-config >> ~/.codex/config.toml
 claude mcp add --transport http relay http://127.0.0.1:7811/mcp \
   --header "Authorization: $(mcp-relay credential-header | jq -r .Authorization)"
 ```
+
+On Windows, append the `client-config` output to `%USERPROFILE%\.codex\config.toml`.
 
 Any other MCP client or SDK connects to `http://127.0.0.1:7811/mcp` with the header printed by
 `mcp-relay credential-header`. Tools are prefixed with their server name, for example
@@ -168,10 +191,13 @@ Each failure has its own exit code, so scripts can react without parsing output:
 
 - **Loopback only.** The relay listens on `127.0.0.1:7811`, requires its bearer token, and rejects
   browser requests.
-- **Encrypted vault.** Credentials are stored with XChaCha20-Poly1305 under `~/.config/mcp-relay`.
-  On macOS the key lives in the Keychain; on Linux and in containers it is a separate key file.
+- **Encrypted vault.** Credentials are stored with XChaCha20-Poly1305 under `~/.config/mcp-relay`
+  (`%LOCALAPPDATA%\mcp-relay` on Windows). On macOS the key lives in the Keychain, on Windows in
+  Credential Manager; on Linux and in containers it is a separate key file.
 - **Nothing forwarded.** Your clients' credentials never reach upstream servers, and local servers
-  only see `PATH`, `HOME`, `TMPDIR`, `LANG`, and their own secrets.
+  only see `PATH`, `HOME`, `TMPDIR`, `LANG`, and their own secrets. On Windows they see `PATH`,
+  `PATHEXT`, `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`,
+  and `TMP` instead.
 - **Single user.** Anyone with the relay token can use every configured server. It is a personal
   gateway, not a multi-tenant one.
 
@@ -210,8 +236,8 @@ scripts/check
 ```
 
 The check runs the comment ban, formatting, Clippy, the unit, property, and acceptance tests,
-Markdown and workflow linting, and `cargo deny`. CI runs it on Linux and macOS, plus a container
-smoke test. It needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),
+Markdown and workflow linting, and `cargo deny`. CI runs it on Linux, macOS, and Windows, plus a
+container smoke test. It needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),
 [rumdl](https://github.com/rvben/rumdl), [ast-grep](https://ast-grep.github.io), and
 [actionlint](https://github.com/rhysd/actionlint).
 

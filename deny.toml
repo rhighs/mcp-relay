@@ -1,5 +1,5 @@
 [graph]
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 
 [advisories]
 version = 2
@@ -25,5 +25,6 @@ allow-build-scripts = [
   "httparse", "icu_normalizer_data", "icu_properties_data", "libc", "nix",
   "num-traits", "parking_lot_core", "proc-macro2", "quinn", "quinn-udp", "quote",
   "ref-cast", "ring", "rmcp", "rustix", "rustls", "serde", "serde_core",
-  "serde_json", "thiserror", "unicode-general-category", "zerocopy", "zmij"
+  "serde_json", "thiserror", "unicode-general-category", "winapi", "windows_aarch64_msvc",
+  "windows_x86_64_gnu", "windows_x86_64_msvc", "zerocopy", "zmij"
 ]

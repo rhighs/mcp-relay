@@ -14,7 +14,9 @@ pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> 
     copy_binary(&std::env::current_exe()?, &binary).await?;
     let service = definition(&binary, home, key_file)?;
     let path = definition_path()?;
-    crate::storage::write_private(&path, service.as_bytes()).await?;
+    crate::storage::write_private(&path, &service).await?;
+    #[cfg(windows)]
+    crate::schtasks::install(&path, config.listen).await?;
     #[cfg(target_os = "macos")]
     {
         let domain = domain().await?;
@@ -45,7 +47,11 @@ pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> 
     Ok(())
 }
 
-pub(crate) async fn restart() -> Result<()> {
+pub(crate) async fn restart(config: &crate::config::Config) -> Result<()> {
+    #[cfg(windows)]
+    crate::schtasks::restart(config.listen).await?;
+    #[cfg(not(windows))]
+    let _ = config;
     #[cfg(target_os = "macos")]
     command(
         "launchctl",
@@ -77,6 +83,8 @@ pub(crate) async fn uninstall() -> Result<()> {
         &["--user", "disable", "--now", "mcp-relay.service"],
     )
     .await;
+    #[cfg(windows)]
+    crate::schtasks::uninstall().await;
     match tokio::fs::remove_file(definition_path()?).await {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
@@ -87,6 +95,7 @@ pub(crate) async fn uninstall() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn user_home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -98,9 +107,14 @@ fn definition_path() -> Result<PathBuf> {
     return Ok(user_home()?.join("Library/LaunchAgents/to.superaligned.mcp-relay.plist"));
     #[cfg(target_os = "linux")]
     return Ok(user_home()?.join(".config/systemd/user/mcp-relay.service"));
+    #[cfg(windows)]
+    return Ok(crate::schtasks::programs()?.join("mcp-relay-task.xml"));
 }
 
 fn service_binary() -> Result<PathBuf> {
+    #[cfg(windows)]
+    return Ok(crate::schtasks::programs()?.join("mcp-relay.exe"));
+    #[cfg(not(windows))]
     Ok(user_home()?.join(".local/bin/mcp-relay"))
 }
 
@@ -118,7 +132,7 @@ pub(crate) async fn copy_binary(source: &Path, destination: &Path) -> Result<()>
     tokio::fs::create_dir_all(destination.parent().context("binary directory missing")?).await?;
     let staged = destination.with_extension("new");
     tokio::fs::copy(source, &staged).await?;
-    tokio::fs::rename(staged, destination).await?;
+    crate::storage::replace_exe(&staged, destination).await?;
     Ok(())
 }
 
@@ -132,7 +146,7 @@ async fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-pub(crate) fn definition(binary: &Path, home: &Path, key_file: Option<&Path>) -> Result<String> {
+pub(crate) fn definition(binary: &Path, home: &Path, key_file: Option<&Path>) -> Result<Vec<u8>> {
     let mut args = vec![
         binary.to_string_lossy().into_owned(),
         "--home".into(),
@@ -154,7 +168,7 @@ pub(crate) fn definition(binary: &Path, home: &Path, key_file: Option<&Path>) ->
         let home = xml(&home.to_string_lossy());
         Ok(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>to.superaligned.mcp-relay</string><key>ProgramArguments</key><array>{args}</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>StandardOutPath</key><string>{home}/service.log</string><key>StandardErrorPath</key><string>{home}/service.log</string></dict></plist>\n"
-        ))
+        ).into_bytes())
     }
     #[cfg(target_os = "linux")]
     {
@@ -165,12 +179,14 @@ pub(crate) fn definition(binary: &Path, home: &Path, key_file: Option<&Path>) ->
             .join(" ");
         Ok(format!(
             "[Unit]\nDescription=Local MCP relay\nAfter=network-online.target\n\n[Service]\nExecStart={args}\nRestart=always\nRestartSec=5\nUMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n"
-        ))
+        ).into_bytes())
     }
+    #[cfg(windows)]
+    crate::schtasks::definition(&args)
 }
 
-#[cfg(target_os = "macos")]
-fn xml(value: &str) -> String {
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn xml(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -220,7 +236,7 @@ async fn bootstrap(domain: &str, path: &str) -> Result<()> {
     }
 }
 
-async fn command(program: &str, args: &[&str]) -> Result<()> {
+pub(crate) async fn command(program: &str, args: &[&str]) -> Result<()> {
     let output = tokio::process::Command::new(program)
         .args(args)
         .output()
@@ -238,6 +254,7 @@ async fn command(program: &str, args: &[&str]) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
     #[test]
     fn service_definition_keeps_paths_as_arguments() {
         let content = definition(
@@ -246,6 +263,7 @@ mod tests {
             Some(Path::new("/private/key")),
         )
         .unwrap();
+        let content = String::from_utf8(content).unwrap();
         assert!(content.contains("serve"));
         assert!(content.contains("/private/key"));
         #[cfg(target_os = "macos")]
@@ -270,11 +288,14 @@ mod tests {
         tokio::fs::write(&source, b"new").await.unwrap();
         copy_binary(&source, &destination).await.unwrap();
         assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"new");
-        let link = directory.path().join("link");
-        tokio::fs::symlink(&destination, &link).await.unwrap();
-        tokio::fs::write(&destination, b"kept").await.unwrap();
-        copy_binary(&link, &destination).await.unwrap();
-        assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"kept");
         assert!(!destination.with_extension("new").exists());
+        #[cfg(unix)]
+        {
+            let link = directory.path().join("link");
+            tokio::fs::symlink(&destination, &link).await.unwrap();
+            tokio::fs::write(&destination, b"kept").await.unwrap();
+            copy_binary(&link, &destination).await.unwrap();
+            assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"kept");
+        }
     }
 }

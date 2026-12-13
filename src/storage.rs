@@ -12,19 +12,13 @@ pub(crate) async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     directory.mode(0o700);
     directory.create(parent).await?;
-    let mut suffix = [0_u8; 8];
-    getrandom::fill(&mut suffix)
-        .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
     let temp = parent.join(format!(
         ".{}.{}.{}.tmp",
         path.file_name()
             .context("file name missing")?
             .to_string_lossy(),
         std::process::id(),
-        suffix
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
+        random_hex()?
     ));
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -34,7 +28,7 @@ pub(crate) async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let result = async {
         file.write_all(bytes).await?;
         file.sync_all().await?;
-        tokio::fs::rename(&temp, path).await?;
+        rename(&temp, path).await?;
         #[cfg(unix)]
         tokio::fs::File::open(parent).await?.sync_all().await?;
         anyhow::Ok(())
@@ -44,6 +38,75 @@ pub(crate) async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = tokio::fs::remove_file(&temp).await;
     }
     result
+}
+
+fn random_hex() -> Result<String> {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+async fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match tokio::fs::rename(from, to).await {
+            Err(err)
+                if cfg!(windows)
+                    && attempts < 20
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(32)) =>
+            {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            res => return res,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) async fn replace_exe(staged: &Path, dst: &Path) -> Result<()> {
+    Ok(tokio::fs::rename(staged, dst).await?)
+}
+
+#[cfg(windows)]
+pub(crate) async fn replace_exe(staged: &Path, dst: &Path) -> Result<()> {
+    let dir = dst.parent().context("binary has no parent directory")?;
+    let prefix = format!(
+        "{}.old-",
+        dst.file_stem()
+            .context("binary has no name")?
+            .to_string_lossy()
+    );
+    sweep(dir, &prefix).await;
+    let old = dir.join(format!("{prefix}{}.exe", random_hex()?));
+    let moved = match tokio::fs::rename(dst, &old).await {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if let Err(err) = tokio::fs::rename(staged, dst).await {
+        if moved {
+            let _ = tokio::fs::rename(&old, dst).await;
+        }
+        return Err(err.into());
+    }
+    sweep(dir, &prefix).await;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn sweep(dir: &Path, prefix: &str) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(prefix) && name.ends_with(".exe") {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
 }
 
 pub(crate) async fn read_private(path: &Path) -> Result<Vec<u8>> {
@@ -149,7 +212,10 @@ pub(crate) async fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
-            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => {
+            Err(error)
+                if error.kind() != std::io::ErrorKind::WouldBlock
+                    && error.raw_os_error() != fs2::lock_contended_error().raw_os_error() =>
+            {
                 return Err(error.into());
             }
             Err(_) if tokio::time::Instant::now() >= deadline => break,
@@ -210,6 +276,20 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(held);
         assert!(waiter.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn replace_exe_swaps_a_binary_that_is_held_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("mcp-relay.exe");
+        let staged = dir.path().join("mcp-relay.new");
+        std::fs::write(&dst, b"old").unwrap();
+        std::fs::write(&staged, b"new").unwrap();
+        let held = std::fs::File::open(&dst).unwrap();
+        replace_exe(&staged, &dst).await.unwrap();
+        drop(held);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert!(!staged.exists());
     }
 
     #[tokio::test]

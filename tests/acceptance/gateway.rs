@@ -112,7 +112,11 @@ async fn list_requests_scope_to_one_upstream_and_report_its_failure() {
     let mut relay = Relay::with_stdio_fixture().await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
     relay.add_http("dead", &format!("http://{address}/mcp"));
     relay.start().await;
     let client = relay.client().await;
@@ -172,10 +176,16 @@ async fn crashed_stdio_upstreams_reconnect_and_their_stderr_is_discarded() {
         .call_tool(echo(serde_json::json!({"stderr":"fixture-stderr-marker"})))
         .await
         .unwrap();
-    let status = std::process::Command::new("kill")
-        .args(["-9", &first])
-        .status()
-        .unwrap();
+    let status = if cfg!(windows) {
+        std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &first])
+            .status()
+    } else {
+        std::process::Command::new("kill")
+            .args(["-9", &first])
+            .status()
+    }
+    .unwrap();
     assert!(status.success());
     let started = Instant::now();
     let second = loop {
@@ -281,5 +291,57 @@ async fn upstreams_slower_to_start_than_the_list_budget_still_connect() {
             "a slow cold start must finish in the background"
         );
     }
+    client.cancel().await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn stdio_cmd_shim_resolves_through_pathext() {
+    let shim = tempfile::tempdir().unwrap();
+    std::fs::write(
+        shim.path().join("fixture.cmd"),
+        format!("@\"{}\" %*\r\n", Relay::fixture_path().display()),
+    )
+    .unwrap();
+    let mut relay = Relay::new().await;
+    relay.success(&["add", "shim", "--command", "fixture"]);
+    let path = std::env::join_paths(
+        std::iter::once(shim.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    relay.env.push(("PATH", path));
+    relay.start().await;
+    let client = relay.client().await;
+    let call = |arguments: serde_json::Value| {
+        let mut request = CallToolRequestParams::new("shim__echo");
+        request.arguments = Some(serde_json::from_value(arguments).unwrap());
+        request
+    };
+    let text =
+        |response: rmcp::model::CallToolResult| response.content[0].as_text().unwrap().text.clone();
+    let echoed = text(
+        client
+            .call_tool(call(serde_json::json!({"value":"through-cmd"})))
+            .await
+            .unwrap(),
+    );
+    assert!(echoed.contains("through-cmd"), "{echoed}");
+    let root = text(
+        client
+            .call_tool(call(serde_json::json!({"env":"SYSTEMROOT"})))
+            .await
+            .unwrap(),
+    );
+    assert!(!root.is_empty());
+    let ambient = text(
+        client
+            .call_tool(call(
+                serde_json::json!({"env":"AMBIENT_SHOULD_NOT_REACH_UPSTREAM"}),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert!(ambient.is_empty());
     client.cancel().await.unwrap();
 }

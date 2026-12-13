@@ -9,7 +9,12 @@ mod lifecycle;
 #[path = "acceptance/cache.rs"]
 mod cache;
 
+#[cfg(unix)]
 #[path = "acceptance/service.rs"]
+mod service;
+
+#[cfg(windows)]
+#[path = "acceptance/service_windows.rs"]
 mod service;
 
 #[path = "acceptance/gateway.rs"]

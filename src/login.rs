@@ -90,6 +90,8 @@ pub(crate) async fn login(
     let browser = std::env::var_os("BROWSER").unwrap_or_else(|| {
         if cfg!(target_os = "macos") {
             "open".into()
+        } else if cfg!(windows) {
+            "explorer.exe".into()
         } else {
             "xdg-open".into()
         }

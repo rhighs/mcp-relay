@@ -15,6 +15,26 @@ use crate::storage::Credentials;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[cfg(not(windows))]
+const RUNTIME_ENV: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG"];
+
+#[cfg(windows)]
+const RUNTIME_ENV: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+];
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 type Running = RunningService<RoleClient, UpstreamClient>;
 
 #[derive(Debug)]
@@ -97,9 +117,20 @@ pub(crate) async fn connect<S: rmcp::ClientHandler>(
 ) -> Result<RunningService<RoleClient, S>> {
     match config {
         Upstream::Stdio { command, args } => {
+            #[cfg(windows)]
+            let mut process = {
+                let mut process = tokio::process::Command::new(resolve(
+                    command,
+                    std::env::var_os("PATH").as_deref(),
+                    std::env::var_os("PATHEXT").as_deref(),
+                ));
+                process.creation_flags(CREATE_NO_WINDOW);
+                process
+            };
+            #[cfg(not(windows))]
             let mut process = tokio::process::Command::new(command);
             process.args(args).kill_on_drop(true).env_clear();
-            for key in ["PATH", "HOME", "TMPDIR", "LANG"] {
+            for key in RUNTIME_ENV {
                 if let Some(value) = std::env::var_os(key) {
                     process.env(key, value);
                 }
@@ -153,6 +184,38 @@ pub(crate) async fn connect<S: rmcp::ClientHandler>(
     }
 }
 
+#[cfg(windows)]
+fn resolve(
+    command: &str,
+    path: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+) -> std::path::PathBuf {
+    let exts: Vec<String> = if std::path::Path::new(command).extension().is_some() {
+        vec![String::new()]
+    } else {
+        pathext
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or(".COM;.EXE;.BAT;.CMD")
+            .split(';')
+            .filter(|ext| !ext.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let dirs: Vec<std::path::PathBuf> = if command.contains(['\\', '/']) {
+        vec![std::path::PathBuf::new()]
+    } else {
+        path.map(|path| std::env::split_paths(path).collect())
+            .unwrap_or_default()
+    };
+    dirs.iter()
+        .flat_map(|dir| {
+            exts.iter()
+                .map(move |ext| dir.join(format!("{command}{ext}")))
+        })
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from(command))
+}
+
 pub(crate) type Connections = std::collections::BTreeMap<String, Arc<Connection>>;
 
 pub(crate) fn client_config() -> rmcp::model::ClientConfig {
@@ -167,5 +230,39 @@ pub(crate) fn lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
         legacy_version: Some(rmcp::model::ProtocolVersion::V_2025_11_25),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_walks_path_in_pathext_order() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tool.cmd"), b"").unwrap();
+        std::fs::write(dir.path().join("tool.exe"), b"").unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        assert_eq!(
+            resolve("tool", Some(&path), Some(".EXE;.CMD".as_ref())),
+            dir.path().join("tool.EXE")
+        );
+        assert_eq!(
+            resolve("tool", Some(&path), Some(".CMD;.EXE".as_ref())),
+            dir.path().join("tool.CMD")
+        );
+        assert_eq!(
+            resolve("tool.cmd", Some(&path), None),
+            dir.path().join("tool.cmd")
+        );
+        let direct = dir.path().join("tool");
+        assert_eq!(
+            resolve(direct.to_str().unwrap(), None, None),
+            direct.with_extension("EXE")
+        );
+        assert_eq!(
+            resolve("missing", Some(&path), None),
+            std::path::PathBuf::from("missing")
+        );
     }
 }

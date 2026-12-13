@@ -26,6 +26,13 @@ fn toml_comments(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn powershell_comments(text: &str) -> Result<(), &'static str> {
+    if text.contains("<#") || text.lines().any(|line| line.trim_start().starts_with('#')) {
+        return Err("GEN-CS-001: PowerShell files contain no comments");
+    }
+    Ok(())
+}
+
 fn dependency_count(manifest: &toml::Value) -> Result<(), &'static str> {
     let base = manifest
         .get("dependencies")
@@ -116,6 +123,13 @@ fn repository_invariants_are_present_and_valid() {
             "{path} contains a comment line"
         );
     }
+    assert!(
+        powershell_comments(
+            &std::fs::read_to_string("install.ps1").expect("installer is readable")
+        )
+        .is_ok(),
+        "install.ps1 contains a comment"
+    );
     let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
     assert!(dependency_count(&manifest).is_ok());
     assert!(gate(include_str!("../scripts/check")).is_ok());
@@ -136,6 +150,14 @@ fn toml_comment_guard_rejects_comment_lines_only() {
     assert!(toml_comments("key = \"#value\"\n[table]\nname = 1 \n").is_ok());
     assert!(toml_comments("# heading\nkey = 1\n").is_err());
     assert!(toml_comments("key = 1\n    # indented\n").is_err());
+}
+
+#[test]
+fn powershell_comment_guard_rejects_line_and_block_comments() {
+    assert!(powershell_comments("$x = 'a#b'\nWrite-Host \"#\"\n").is_ok());
+    assert!(powershell_comments("# note\n$x = 1\n").is_err());
+    assert!(powershell_comments("$x = 1\n    #requires -Version 5\n").is_err());
+    assert!(powershell_comments("<# block #>\n").is_err());
 }
 
 #[test]

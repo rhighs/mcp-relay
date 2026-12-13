@@ -44,9 +44,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
             Arc::<str>::from(token),
             authorize,
         ));
-    let listener = tokio::net::TcpListener::bind(config.listen)
-        .await
-        .context("bind listener")?;
+    let listener = bind(config.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "relay listening");
     let http_stop = CancellationToken::new();
     let stopped = http_stop.clone();
@@ -69,7 +67,41 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     result.context("serve HTTP")
 }
 
+async fn bind(addr: std::net::SocketAddr) -> Result<tokio::net::TcpListener> {
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN + Duration::from_secs(5);
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            res => return res.context("bind listener"),
+        }
+    }
+}
+
 async fn signal() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        if let (Ok(mut brk), Ok(mut close), Ok(mut shutdown), Ok(mut logoff)) = (
+            windows::ctrl_break(),
+            windows::ctrl_close(),
+            windows::ctrl_shutdown(),
+            windows::ctrl_logoff(),
+        ) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = brk.recv() => {},
+                _ = close.recv() => {},
+                _ = shutdown.recv() => {},
+                _ = logoff.recv() => {},
+            }
+            return;
+        }
+    }
     #[cfg(unix)]
     {
         let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());

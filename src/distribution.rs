@@ -154,7 +154,8 @@ fn asset_name(os: &str, arch: &str, proc_translated: &[u8]) -> Result<String> {
     let os = match os {
         "macos" => "darwin",
         "linux" => "linux",
-        _ => bail!("updates support macOS and Linux"),
+        "windows" => "windows",
+        _ => bail!("updates support macOS, Linux and Windows"),
     };
     let architecture = match arch {
         "aarch64" => "arm64",
@@ -162,7 +163,8 @@ fn asset_name(os: &str, arch: &str, proc_translated: &[u8]) -> Result<String> {
         "x86_64" => "x86_64",
         _ => bail!("updates support ARM64 and x86_64"),
     };
-    Ok(format!("mcp-relay-{os}-{architecture}"))
+    let suffix = if os == "windows" { ".exe" } else { "" };
+    Ok(format!("mcp-relay-{os}-{architecture}{suffix}"))
 }
 
 fn proc_translated() -> Vec<u8> {
@@ -259,7 +261,7 @@ async fn install_response(
             file.set_permissions(std::fs::Permissions::from_mode(0o755))
                 .await?;
         }
-        tokio::fs::rename(&staged, destination)
+        crate::storage::replace_exe(&staged, destination)
             .await
             .context("cannot replace binary")?;
         anyhow::Ok(())
@@ -310,7 +312,14 @@ mod tests {
             asset_name("linux", "x86_64", b"1\n").unwrap(),
             "mcp-relay-linux-x86_64"
         );
-        assert!(asset_name("windows", "x86_64", b"").is_err());
+        assert_eq!(
+            asset_name("windows", "x86_64", b"").unwrap(),
+            "mcp-relay-windows-x86_64.exe"
+        );
+        assert_eq!(
+            asset_name("windows", "aarch64", b"").unwrap(),
+            "mcp-relay-windows-arm64.exe"
+        );
         assert!(asset_name("linux", "riscv64", b"").is_err());
     }
 
