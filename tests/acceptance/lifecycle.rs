@@ -106,7 +106,7 @@ async fn unavailable_upstreams_do_not_hide_healthy_catalogues() {
     ]);
     relay.start().await;
     let client = relay.client().await;
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 3);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 6);
     assert_eq!(client.list_all_prompts().await.unwrap().len(), 1);
     assert_eq!(client.list_all_resources().await.unwrap().len(), 1);
     assert!(
@@ -242,7 +242,7 @@ async fn negotiates_legacy_clients_and_rejects_oversize_requests() {
 }
 
 #[tokio::test]
-async fn provider_error_text_cannot_leak_secrets_into_daemon_logs() {
+async fn provider_error_text_reaches_the_client_but_never_the_daemon_log() {
     let mut relay = Relay::new().await;
     relay.success(&[
         "add",
@@ -255,8 +255,11 @@ async fn provider_error_text_cannot_leak_secrets_into_daemon_logs() {
     let mut request = CallToolRequestParams::new("stdio__echo");
     request.arguments =
         Some(serde_json::from_value(serde_json::json!({"protocol_error":true})).unwrap());
-    let error = client.call_tool(request).await.unwrap_err();
-    assert!(!error.to_string().contains("provider-echo-secret"));
+    let Err(rmcp::ServiceError::McpError(error)) = client.call_tool(request).await else {
+        panic!("upstream errors must reach the client as JSON-RPC errors");
+    };
+    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert_eq!(error.message, "provider-echo-secret-must-not-be-logged");
     let log = std::fs::read_to_string(relay.directory.path().join("daemon.log")).unwrap();
     assert!(
         !log.contains("provider-echo-secret"),

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 
 use anyhow::{Result, bail};
-use rmcp::model::{PaginatedRequestParams, Prompt, Resource, Tool};
+use rmcp::model::{PaginatedRequestParams, Prompt, Resource, ResourceTemplate, Tool};
 use rmcp::service::{Peer, RoleClient};
 
 const MAX_ITEMS: usize = 10_000;
@@ -80,6 +80,23 @@ pub(crate) async fn resources(peer: &Peer<RoleClient>) -> Result<Vec<Resource>> 
         let result = peer.list_resources(request).await?;
         Ok(Page {
             items: result.resources,
+            cursor: result.next_cursor,
+        })
+    })
+    .await
+}
+
+pub(crate) async fn templates(peer: &Peer<RoleClient>) -> Result<Vec<ResourceTemplate>> {
+    if peer
+        .peer_info()
+        .is_none_or(|info| info.capabilities.resources.is_none())
+    {
+        return Ok(Vec::new());
+    }
+    collect(|request| async move {
+        let result = peer.list_resource_templates(request).await?;
+        Ok(Page {
+            items: result.resource_templates,
             cursor: result.next_cursor,
         })
     })

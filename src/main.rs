@@ -5,6 +5,8 @@ mod credentials;
 mod distribution;
 mod gateway;
 mod login;
+mod naming;
+mod progress;
 mod server;
 mod service;
 mod storage;

@@ -54,7 +54,7 @@ async fn upstream_catalogue_failures_are_not_hidden_by_sdk_response_caching() {
     relay.add_http("cached", &format!("http://{address}/mcp"));
     relay.start().await;
     let client = relay.client().await;
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 3);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 6);
     online.store(false, Ordering::SeqCst);
     client.peer().clear_response_cache().await;
     assert!(

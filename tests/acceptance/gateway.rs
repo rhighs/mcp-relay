@@ -1,0 +1,198 @@
+use std::time::{Duration, Instant};
+
+use rmcp::model::{CallToolRequestParams, ErrorCode, PaginatedRequestParams, RequestMetaObject};
+use rmcp::{ErrorData, ServiceError};
+
+use crate::support::{Relay, fixture::INVALID_MESSAGE};
+
+fn echo(arguments: serde_json::Value) -> CallToolRequestParams {
+    let mut request = CallToolRequestParams::new("stdio__echo");
+    request.arguments = Some(serde_json::from_value(arguments).expect("arguments are an object"));
+    request
+}
+
+fn rpc_error(result: Result<impl std::fmt::Debug, ServiceError>) -> ErrorData {
+    match result {
+        Err(ServiceError::McpError(error)) => error,
+        other => panic!("expected a JSON-RPC error, got {other:?}"),
+    }
+}
+
+fn scoped(upstream: &str) -> Option<PaginatedRequestParams> {
+    let mut meta = RequestMetaObject::new();
+    meta.insert("dev.mcp-relay/upstream".into(), upstream.into());
+    let mut request = PaginatedRequestParams::default();
+    request.meta = Some(meta);
+    Some(request)
+}
+
+async fn hanging_upstream() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback port is available");
+    let address = listener.local_addr().expect("listener has an address");
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    (format!("http://{address}/mcp"), task)
+}
+
+#[tokio::test]
+async fn upstream_errors_keep_their_code_and_relay_errors_carry_a_kind() {
+    let mut relay = Relay::with_stdio_fixture().await;
+    relay.start().await;
+    let client = relay.client().await;
+    let error = rpc_error(
+        client
+            .call_tool(echo(serde_json::json!({"invalid":true})))
+            .await,
+    );
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    let clean: String = INVALID_MESSAGE
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    assert!(error.message.starts_with(&clean), "{}", error.message);
+    assert_eq!(error.message.chars().count(), 512);
+    assert!(error.data.is_none(), "upstream error data must be dropped");
+    let unknown = rpc_error(
+        client
+            .call_tool(CallToolRequestParams::new("missing__echo"))
+            .await,
+    );
+    assert_eq!(unknown.code, ErrorCode::INVALID_PARAMS);
+    assert_eq!(unknown.data.unwrap()["relay"], "unknown_upstream");
+    let slow = rpc_error(
+        client
+            .call_tool(CallToolRequestParams::new("stdio__slow"))
+            .await,
+    );
+    assert_eq!(slow.data.unwrap()["relay"], "timeout");
+    let log = std::fs::read_to_string(relay.directory.path().join("daemon.log")).unwrap();
+    assert!(!log.contains("fixture rejected"));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalogues_fan_out_concurrently_past_hanging_upstreams_and_oversized_names() {
+    let mut relay = Relay::with_stdio_fixture().await;
+    let (first, first_task) = hanging_upstream().await;
+    let (second, second_task) = hanging_upstream().await;
+    relay.add_http("hang-one", &first);
+    relay.add_http("hang-two", &second);
+    relay.start().await;
+    let client = relay.client().await;
+    let started = Instant::now();
+    let tools = client.list_all_tools().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let mut names: Vec<_> = tools.iter().map(|tool| tool.name.to_string()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "stdio__ask",
+            "stdio__echo",
+            "stdio__failure",
+            "stdio__link",
+            "stdio__progress",
+            "stdio__slow"
+        ],
+        "the over-long tool is skipped and the hanging upstreams are omitted"
+    );
+    client.cancel().await.unwrap();
+    first_task.abort();
+    second_task.abort();
+}
+
+#[tokio::test]
+async fn list_requests_scope_to_one_upstream_and_report_its_failure() {
+    let mut relay = Relay::with_stdio_fixture().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    relay.add_http("dead", &format!("http://{address}/mcp"));
+    relay.start().await;
+    let client = relay.client().await;
+    client
+        .peer()
+        .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
+        .await;
+    let tools = client.list_tools(scoped("stdio")).await.unwrap().tools;
+    assert_eq!(tools.len(), 6);
+    assert!(tools.iter().all(|tool| tool.name.starts_with("stdio__")));
+    let prompts = client.list_prompts(scoped("stdio")).await.unwrap().prompts;
+    assert_eq!(prompts.len(), 1);
+    let resources = client.list_resources(scoped("stdio")).await.unwrap();
+    assert_eq!(resources.resources.len(), 1);
+    let dead = rpc_error(client.list_tools(scoped("dead")).await);
+    assert_eq!(dead.data.unwrap()["relay"], "unavailable");
+    let unknown = rpc_error(client.list_tools(scoped("missing")).await);
+    assert_eq!(unknown.code, ErrorCode::INVALID_PARAMS);
+    assert_eq!(unknown.data.unwrap()["relay"], "unknown_upstream");
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 6);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn upstreams_see_the_relay_identity_and_never_the_downstream_lifecycle_meta() {
+    let mut relay = Relay::with_stdio_fixture().await;
+    relay.start().await;
+    let client = relay.client().await;
+    let mut request = echo(serde_json::json!({"meta":true}));
+    let mut meta = RequestMetaObject::new();
+    meta.insert("dev.example/trace".into(), "trace-1".into());
+    meta.insert("dev.mcp-relay/upstream".into(), "stdio".into());
+    request.meta = Some(meta);
+    let response = client.call_tool(request).await.unwrap();
+    let seen: serde_json::Value =
+        serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(seen["dev.example/trace"], "trace-1");
+    assert!(seen.get("dev.mcp-relay/upstream").is_none());
+    let identity = &seen["io.modelcontextprotocol/clientInfo"];
+    assert_eq!(identity["name"], "mcp-relay");
+    assert_eq!(identity["version"], env!("CARGO_PKG_VERSION"));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn crashed_stdio_upstreams_reconnect_and_their_stderr_is_discarded() {
+    let mut relay = Relay::with_stdio_fixture().await;
+    relay.start().await;
+    let client = relay.client().await;
+    let pid =
+        |response: rmcp::model::CallToolResult| response.content[0].as_text().unwrap().text.clone();
+    let first = pid(client
+        .call_tool(echo(serde_json::json!({"pid":true})))
+        .await
+        .unwrap());
+    client
+        .call_tool(echo(serde_json::json!({"stderr":"fixture-stderr-marker"})))
+        .await
+        .unwrap();
+    let status = std::process::Command::new("kill")
+        .args(["-9", &first])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let started = Instant::now();
+    let second = loop {
+        if let Ok(response) = client
+            .call_tool(echo(serde_json::json!({"pid":true})))
+            .await
+        {
+            break pid(response);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a closed upstream must reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_ne!(first, second);
+    let log = std::fs::read_to_string(relay.directory.path().join("daemon.log")).unwrap();
+    assert!(!log.contains("fixture-stderr-marker"));
+    client.cancel().await.unwrap();
+}

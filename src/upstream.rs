@@ -10,20 +10,31 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use tokio::sync::Mutex;
 
 use crate::config::{Auth, Upstream};
+use crate::progress::{Progress, UpstreamClient};
 use crate::storage::Credentials;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+type Running = RunningService<RoleClient, UpstreamClient>;
 
 #[derive(Debug)]
 pub(crate) struct Connection {
     config: Upstream,
-    running: Mutex<Option<RunningService<RoleClient, rmcp::model::ClientConfig>>>,
+    progress: Progress,
+    running: Mutex<Option<Running>>,
 }
 
 impl Connection {
     pub(crate) fn new(config: Upstream) -> Self {
         Self {
             config,
+            progress: Progress::default(),
             running: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn progress(&self) -> &Progress {
+        &self.progress
     }
 
     pub(crate) async fn peer(
@@ -32,15 +43,24 @@ impl Connection {
         name: &str,
     ) -> Result<Peer<RoleClient>> {
         let mut running = self.running.lock().await;
-        if let Some(client) = running.as_ref().filter(|client| !client.is_closed()) {
+        if let Some(client) = running
+            .as_ref()
+            .filter(|client| !client.is_closed() && !client.peer().is_transport_closed())
+        {
             return Ok(client.peer().clone());
         }
         if let Some(old) = running.take() {
             let _ = tokio::time::timeout(Duration::from_secs(5), old.cancel()).await;
         }
-        let client = connect(&self.config, vault, name)
-            .await
-            .with_context(|| format!("connect upstream {name}"))?;
+        let handler = UpstreamClient {
+            info: client_config(),
+            progress: self.progress.clone(),
+        };
+        let client =
+            tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.config, vault, name, handler))
+                .await
+                .with_context(|| format!("connect upstream {name} timed out"))?
+                .with_context(|| format!("connect upstream {name}"))?;
         client
             .peer()
             .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
@@ -60,19 +80,16 @@ impl Connection {
     }
 }
 
-pub(crate) async fn connect(
+pub(crate) async fn connect<S: rmcp::ClientHandler>(
     config: &Upstream,
     vault: &crate::vault::Vault,
     name: &str,
-) -> Result<RunningService<RoleClient, rmcp::model::ClientConfig>> {
+    handler: S,
+) -> Result<RunningService<RoleClient, S>> {
     match config {
         Upstream::Stdio { command, args } => {
             let mut process = tokio::process::Command::new(command);
-            process
-                .args(args)
-                .kill_on_drop(true)
-                .stderr(std::process::Stdio::null())
-                .env_clear();
+            process.args(args).kill_on_drop(true).env_clear();
             for key in ["PATH", "HOME", "TMPDIR", "LANG"] {
                 if let Some(value) = std::env::var_os(key) {
                     process.env(key, value);
@@ -86,10 +103,10 @@ pub(crate) async fn connect(
                     process.env(key, value);
                 }
             }
-            let transport = TokioChildProcess::new(process)?;
-            Ok(client_config()
-                .serve_with_lifecycle(transport, lifecycle())
-                .await?)
+            let (transport, _) = TokioChildProcess::builder(process)
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            Ok(handler.serve_with_lifecycle(transport, lifecycle()).await?)
         }
         Upstream::Http { url, auth } => {
             let http = reqwest::Client::builder()
@@ -115,11 +132,9 @@ pub(crate) async fn connect(
                 }
                 let client = AuthClient::new(http, authorization);
                 let transport = StreamableHttpClientTransport::with_client(client, transport);
-                return Ok(client_config()
-                    .serve_with_lifecycle(transport, lifecycle())
-                    .await?);
+                return Ok(handler.serve_with_lifecycle(transport, lifecycle()).await?);
             }
-            Ok(client_config()
+            Ok(handler
                 .serve_with_lifecycle(
                     StreamableHttpClientTransport::with_client(http, transport),
                     lifecycle(),
@@ -131,9 +146,12 @@ pub(crate) async fn connect(
 
 pub(crate) type Connections = std::collections::BTreeMap<String, Arc<Connection>>;
 
-fn client_config() -> rmcp::model::ClientConfig {
-    rmcp::model::ClientConfig::default()
-        .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
+pub(crate) fn client_config() -> rmcp::model::ClientConfig {
+    rmcp::model::ClientConfig::new(
+        rmcp::model::ClientCapabilities::default(),
+        rmcp::model::Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
+    )
+    .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
 }
 
 fn lifecycle() -> ClientLifecycleMode {

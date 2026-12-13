@@ -12,6 +12,12 @@ mod cache;
 #[path = "acceptance/service.rs"]
 mod service;
 
+#[path = "acceptance/gateway.rs"]
+mod gateway;
+
+#[path = "acceptance/protocol.rs"]
+mod protocol;
+
 use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolRequestParams, GetPromptRequestParams, ReadResourceRequestParams};
@@ -46,7 +52,7 @@ async fn aggregates_real_http_and_stdio_with_colliding_names_and_pagination() {
     let tools = client.list_all_tools().await.unwrap();
     assert_eq!(
         tools.len(),
-        6,
+        12,
         "both paginated upstreams must be fully enumerated"
     );
     for name in [
@@ -105,7 +111,7 @@ async fn aggregates_real_http_and_stdio_with_colliding_names_and_pagination() {
     let client = relay.client().await;
     assert_eq!(
         client.list_all_tools().await.unwrap().len(),
-        6,
+        12,
         "restart must preserve server config and vault access"
     );
     client.cancel().await.unwrap();

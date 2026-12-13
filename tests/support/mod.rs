@@ -61,6 +61,18 @@ impl Relay {
         relay
     }
 
+    pub(crate) async fn with_stdio_fixture() -> Self {
+        let relay = Self::new().await;
+        let fixture = Self::fixture_path();
+        relay.success(&[
+            "add",
+            "stdio",
+            "--command",
+            fixture.to_str().expect("fixture path is UTF-8"),
+        ]);
+        relay
+    }
+
     pub(crate) fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-relay"));
         command.env(
@@ -140,13 +152,23 @@ impl Relay {
     pub(crate) async fn client(
         &self,
     ) -> rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig> {
+        self.client_with(
+            rmcp::model::ClientConfig::default()
+                .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28),
+        )
+        .await
+    }
+
+    pub(crate) async fn client_with<S: rmcp::ClientHandler>(
+        &self,
+        handler: S,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, S> {
         let transport = StreamableHttpClientTransport::with_client(
             reqwest::Client::new(),
             StreamableHttpClientTransportConfig::with_uri(self.endpoint.clone())
                 .auth_header(&self.token),
         );
-        rmcp::model::ClientConfig::default()
-            .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
+        handler
             .serve_with_lifecycle(
                 transport,
                 ClientLifecycleMode::Discover {
