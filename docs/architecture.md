@@ -20,9 +20,12 @@ upstream failures or authorization changes.
 
 Provider error strings are treated as untrusted data. They are never logged:
 only the requesting client receives the upstream's JSON-RPC code with a message
-stripped of control characters and capped at 512 characters, and `data` is
-dropped. Relay-originated errors carry a `data.relay` kind instead, so clients
-can tell a rejected request from an outage.
+stripped of control characters and capped at 512 characters. `data` is dropped
+except where the specification makes it normative: `elicitations` on -32042 and
+`uri` on -32002, rewritten to the relay resource URI. Hop-level codes -32022,
+-32021 and -32020 become relay errors. Relay-originated errors carry a
+`data.relay` kind instead, so clients can tell a rejected request from an
+outage.
 
 Resources are wrapped as `mcp-relay://<upstream>/?uri=<uri>`. Templates use a
 raw form, `mcp-relay://<upstream>/raw/<template>`, because RFC 6570 expansion

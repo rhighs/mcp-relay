@@ -57,10 +57,14 @@ async fn pump(
     response: impl Future<Output = Result<ServerResult, ServiceError>>,
 ) -> Result<ServerResult, ServiceError> {
     tokio::pin!(response);
+    let mut last = None;
     loop {
         tokio::select! {
             biased;
             Some(update) = subscription.receiver.recv() => {
+                if !advances(&mut last, update.progress) {
+                    continue;
+                }
                 let mut params = ProgressNotificationParam::new(token.clone(), update.progress);
                 params.total = update.total;
                 params.message = update.message;
@@ -69,6 +73,14 @@ async fn pump(
             result = &mut response => return result,
         }
     }
+}
+
+fn advances(last: &mut Option<f64>, progress: f64) -> bool {
+    if last.is_some_and(|last| progress <= last) {
+        return false;
+    }
+    *last = Some(progress);
+    true
 }
 
 struct Abandon {
@@ -269,6 +281,16 @@ mod tests {
             .clone()
             .unwrap()["relay"]
             .clone()
+    }
+
+    #[test]
+    fn only_increasing_progress_is_forwarded() {
+        let mut last = None;
+        let kept: Vec<f64> = [0.5, 0.7, 0.5, 0.7, 0.9]
+            .into_iter()
+            .filter(|progress| advances(&mut last, *progress))
+            .collect();
+        assert_eq!(kept, [0.5, 0.7, 0.9]);
     }
 
     #[test]

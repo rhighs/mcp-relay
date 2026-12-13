@@ -196,3 +196,90 @@ async fn crashed_stdio_upstreams_reconnect_and_their_stderr_is_discarded() {
     assert!(!log.contains("fixture-stderr-marker"));
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn hop_level_upstream_codes_become_relay_errors_and_normative_data_survives() {
+    let mut relay = Relay::with_stdio_fixture().await;
+    relay.start().await;
+    let client = relay.client().await;
+    for (code, tag) in [
+        (-32022, "unsupported"),
+        (-32021, "unsupported"),
+        (-32020, "unavailable"),
+    ] {
+        let error = rpc_error(
+            client
+                .call_tool(echo(serde_json::json!({"code": code, "data": {"x": 1}})))
+                .await,
+        );
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR, "{code}");
+        assert_eq!(error.data.unwrap(), serde_json::json!({"relay": tag}));
+    }
+    let elicitations = serde_json::json!([{"mode": "url", "url": "https://example.test/a"}]);
+    let error = rpc_error(
+        client
+            .call_tool(echo(serde_json::json!({
+                "code": -32042,
+                "data": {"elicitations": elicitations, "private": "fixture"}
+            })))
+            .await,
+    );
+    assert_eq!(error.code, ErrorCode(-32042));
+    assert_eq!(
+        error.data.unwrap(),
+        serde_json::json!({"elicitations": elicitations})
+    );
+    let error = rpc_error(
+        client
+            .call_tool(echo(serde_json::json!({
+                "code": -32002,
+                "data": {"uri": "fixture://gone", "private": "fixture"}
+            })))
+            .await,
+    );
+    assert_eq!(
+        error.data.unwrap(),
+        serde_json::json!({"uri": "mcp-relay://stdio/?uri=fixture%3A%2F%2Fgone"})
+    );
+    let error = rpc_error(
+        client
+            .call_tool(echo(
+                serde_json::json!({"code": -32000, "data": {"private": "fixture"}}),
+            ))
+            .await,
+    );
+    assert!(error.data.is_none());
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn upstreams_slower_to_start_than_the_list_budget_still_connect() {
+    let mut relay = Relay::new().await;
+    relay.success(&[
+        "add",
+        "stdio",
+        "--command",
+        Relay::fixture_path().to_str().unwrap(),
+        "--",
+        "--start-delay-ms",
+        "3000",
+    ]);
+    relay.start().await;
+    let client = relay.client().await;
+    client
+        .peer()
+        .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
+        .await;
+    assert!(client.list_all_tools().await.unwrap().is_empty());
+    let started = Instant::now();
+    loop {
+        if client.list_all_tools().await.unwrap().len() == 6 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a slow cold start must finish in the background"
+        );
+    }
+    client.cancel().await.unwrap();
+}

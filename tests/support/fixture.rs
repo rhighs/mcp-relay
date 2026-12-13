@@ -1,9 +1,9 @@
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
-    CompletionInfo, ContentBlock, GetPromptRequestParams, GetPromptResponse, InputRequiredResult,
-    JsonObject, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ReadResourceRequestParams,
-    ReadResourceResponse, Reference, ServerCapabilities, ServerConfig,
+    CompletionInfo, ContentBlock, ErrorCode, GetPromptRequestParams, GetPromptResponse,
+    InputRequiredResult, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    ReadResourceRequestParams, ReadResourceResponse, Reference, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler};
@@ -48,6 +48,19 @@ async fn progress(context: &RequestContext<RoleServer>) -> Result<CallToolRespon
         }
     }
     text("progress done")
+}
+
+async fn burst(
+    context: &RequestContext<RoleServer>,
+    count: u32,
+) -> Result<CallToolResponse, ErrorData> {
+    if let Some(token) = context.meta.get_progress_token() {
+        for step in 1..=count {
+            let update = ProgressNotificationParam::new(token.clone(), f64::from(step));
+            let _ = context.peer.notify_progress(update).await;
+        }
+    }
+    text("burst done")
 }
 
 fn link() -> Result<CallToolResponse, ErrorData> {
@@ -96,6 +109,11 @@ fn echo(
             format!("{INVALID_MESSAGE}{}", "x".repeat(1024)),
             Some(serde_json::json!({"provider":"fixture-private-data"})),
         ));
+    }
+    if let Some(code) = argument(arguments, "code").and_then(serde_json::Value::as_i64) {
+        let code = i32::try_from(code).expect("fixture codes fit in i32");
+        let data = argument(arguments, "data").cloned();
+        return Err(ErrorData::new(ErrorCode(code), "fixture error", data));
     }
     if argument(arguments, "pid").is_some() {
         return text(std::process::id().to_string());
@@ -177,6 +195,12 @@ impl ServerHandler for Fixture {
                     .and_then(serde_json::Value::as_u64)
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                if let Some(count) = argument(request.arguments.as_ref(), "burst")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    let count = u32::try_from(count).expect("fixture bursts fit in u32");
+                    return burst(&context, count).await;
                 }
                 echo(request, &context)
             }

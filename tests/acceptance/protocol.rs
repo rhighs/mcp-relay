@@ -200,6 +200,28 @@ async fn upstream_progress_reaches_the_downstream_under_its_own_token() {
 }
 
 #[tokio::test]
+async fn bursts_of_upstream_progress_reach_the_downstream_strictly_increasing() {
+    let mut relay = Relay::with_stdio_fixture().await;
+    relay.start().await;
+    let (handler, mut received) = downstream(ClientCapabilities::default());
+    let client = relay.client_with(handler).await;
+    let mut request = CallToolRequestParams::new("stdio__echo");
+    request.arguments = Some(serde_json::from_value(serde_json::json!({"burst": 200})).unwrap());
+    let result = client.call_tool(request).await.unwrap();
+    assert_eq!(result.content[0].as_text().unwrap().text, "burst done");
+    let mut updates = Vec::new();
+    while let Ok(update) = received.try_recv() {
+        updates.push(update.progress);
+    }
+    assert!(!updates.is_empty());
+    assert!(
+        updates.windows(2).all(|pair| pair[0] < pair[1]),
+        "{updates:?}"
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn input_required_results_pass_through_only_for_declared_capabilities() {
     let mut relay = Relay::with_stdio_fixture().await;
     relay.start().await;

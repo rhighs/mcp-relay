@@ -121,12 +121,13 @@ pub(crate) async fn aggregate<T: Item>(
     }
     let mut batches = BTreeMap::new();
     while let Some(joined) = fetches.join_next().await {
-        let (name, fetched) = joined.map_err(|error| classify(&error.into()))?;
+        let (name, fetched) = joined
+            .map_err(|_| Relay::Unavailable.error("upstream unavailable; run mcp-relay doctor"))?;
         match fetched {
             Ok(items) => {
                 batches.insert(name, items);
             }
-            Err(error) if targets.scoped => return Err(classify(&error)),
+            Err(error) if targets.scoped => return Err(classify(&error, &name)),
             Err(_) => tracing::warn!(upstream = name, "catalogue unavailable"),
         }
     }

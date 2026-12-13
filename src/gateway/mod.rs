@@ -68,6 +68,7 @@ impl Gateway {
     async fn bounded<T>(
         &self,
         context: &RequestContext<RoleServer>,
+        upstream: &str,
         operation: impl Future<Output = Result<T>>,
     ) -> Result<T, ErrorData> {
         self.admit(context, async {
@@ -76,7 +77,7 @@ impl Gateway {
                 .map_err(|_| {
                     Relay::Timeout.error("upstream request timed out; call was not retried")
                 })?
-                .map_err(|error| failure::classify(&error))
+                .map_err(|error| failure::classify(&error, upstream))
         })
         .await
     }
@@ -151,7 +152,7 @@ impl ServerHandler for Gateway {
     ) -> Result<CallToolResponse, ErrorData> {
         let (name, connection, original) = self.route(&request.name)?;
         request.name = original.into();
-        self.bounded(&context, async {
+        self.bounded(&context, name, async {
             let peer = connection.peer(&self.vault, name).await?;
             let request = CallToolRequest::new(request).into();
             let result = forward::send(&peer, connection.progress(), &context, request).await?;
@@ -178,7 +179,7 @@ impl ServerHandler for Gateway {
     ) -> Result<GetPromptResponse, ErrorData> {
         let (name, connection, original) = self.route(&request.name)?;
         request.name = original;
-        self.bounded(&context, async {
+        self.bounded(&context, name, async {
             let peer = connection.peer(&self.vault, name).await?;
             let request = GetPromptRequest::new(request).into();
             let result = forward::send(&peer, connection.progress(), &context, request).await?;
@@ -217,7 +218,7 @@ impl ServerHandler for Gateway {
         let (upstream, original) = parse_resource(&request.uri)?;
         let (name, connection) = self.upstream(&upstream)?;
         request.uri = original;
-        self.bounded(&context, async {
+        self.bounded(&context, name, async {
             let peer = connection.peer(&self.vault, name).await?;
             let request = ReadResourceRequest::new(request).into();
             let result = forward::send(&peer, connection.progress(), &context, request).await?;
@@ -244,7 +245,7 @@ impl ServerHandler for Gateway {
             }
             _ => return Err(Relay::Unsupported.error("unsupported completion reference")),
         };
-        self.bounded(&context, async {
+        self.bounded(&context, name, async {
             let peer = connection.peer(&self.vault, name).await?;
             if peer
                 .peer_info()

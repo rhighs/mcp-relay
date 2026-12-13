@@ -223,7 +223,9 @@ HTTP and stdio upstreams; tools/list and tools/call; prompts/list and prompts/ge
 resources/list, resources/templates/list and resources/read; completion/complete
 for prompt arguments and resource templates; progress notifications for calls in
 flight. Catalogues query upstreams concurrently, each bounded by 15 seconds or
-the operation timeout, whichever is shorter. Upstream pagination is collected
+the operation timeout, whichever is shorter. A connection still starting when
+that budget ends keeps starting in the background, for up to 15 seconds, so a
+later request can use it. Upstream pagination is collected
 with item and page bounds. An unavailable upstream, or an item whose relay name
 exceeds 128 characters, is omitted from catalogues, with diagnostics in the log;
 direct calls surface an error. Set the `_meta` key `dev.mcp-relay/upstream` on a
@@ -237,18 +239,22 @@ addressed as `mcp-relay://<upstream>/raw/<template>`; everything after `raw/`
 reaches the upstream verbatim, so expanded templates route correctly.
 
 Upstream JSON-RPC errors keep their code. Their message loses control
-characters and is capped at 512 characters, and their `data` is dropped.
+characters and is capped at 512 characters. Their `data` is dropped, except
+`data.elicitations` on -32042 and `data.uri` on -32002, which is rewritten to
+the relay resource URI. Upstream -32022, -32021 and -32020 errors concern the
+relay's own connection and come back as `unsupported` or `unavailable` relay
+errors.
 Relay errors carry `data.relay`: `busy`, `timeout`, `cancelled`, `unavailable`,
 `unsupported` or `unknown_upstream`.
 
 Progress notifications from an upstream reach the downstream under the
-downstream's own progress token. Multi round-trip requests pass through
-statelessly: elicitation, sampling and roots reach clients only as 2026-07-28
-`input_required` results, and only when the request `_meta` declares the
-matching client capability. The relay mirrors those capabilities upstream and no
-others, and the client's retry with `inputResponses` and `requestState` is
-forwarded unchanged. Forwarded requests drop the downstream's lifecycle and
-identity `_meta`.
+downstream's own progress token; updates that do not increase are dropped. Multi
+round-trip requests pass through statelessly: elicitation, sampling and roots
+reach clients only as 2026-07-28 `input_required` results, and only when the
+request `_meta` declares the matching client capability. The relay mirrors those
+capabilities upstream and no others, and the client's retry with
+`inputResponses` and `requestState` is forwarded unchanged. Forwarded requests
+drop the downstream's lifecycle and identity `_meta`.
 
 Not exposed, and why:
 

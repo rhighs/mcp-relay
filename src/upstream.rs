@@ -38,10 +38,19 @@ impl Connection {
     }
 
     pub(crate) async fn peer(
-        &self,
+        self: &Arc<Self>,
         vault: &crate::vault::Vault,
         name: &str,
     ) -> Result<Peer<RoleClient>> {
+        let connection = Arc::clone(self);
+        let vault = vault.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move { connection.establish(&vault, &name).await })
+            .await
+            .context("upstream connect task failed")?
+    }
+
+    async fn establish(&self, vault: &crate::vault::Vault, name: &str) -> Result<Peer<RoleClient>> {
         let mut running = self.running.lock().await;
         if let Some(client) = running
             .as_ref()
