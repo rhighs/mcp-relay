@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rmcp::model::CallToolRequestParams;
@@ -263,4 +263,69 @@ async fn provider_error_text_cannot_leak_secrets_into_daemon_logs() {
         "untrusted provider error text must not be recorded in the daemon log"
     );
     client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_drains_in_flight_requests_before_exiting() {
+    let mut relay = Relay::new().await;
+    relay.success(&[
+        "add",
+        "stdio",
+        "--command",
+        Relay::fixture_path().to_str().unwrap(),
+    ]);
+    relay.start().await;
+    let client = relay.client().await;
+    client.list_all_tools().await.unwrap();
+    let peer = client.peer().clone();
+    let pending = tokio::spawn(async move {
+        let mut request = CallToolRequestParams::new("stdio__echo");
+        request.arguments =
+            Some(serde_json::from_value(serde_json::json!({"delay_ms":700})).unwrap());
+        peer.call_tool(request).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    let mut child = relay.terminate();
+    let response = pending
+        .await
+        .unwrap()
+        .expect("in-flight call must complete");
+    assert!(
+        serde_json::to_string(&response)
+            .unwrap()
+            .contains("delay_ms")
+    );
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "graceful shutdown must exit cleanly");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "drain must not wait for the forced shutdown deadline"
+    );
+}
+
+#[tokio::test]
+async fn relative_vault_key_file_is_resolved_before_it_is_written() {
+    let relay = Relay::new().await;
+    let output = Command::new(env!("CARGO_BIN_EXE_mcp-relay"))
+        .current_dir(relay.directory.path())
+        .arg("--home")
+        .arg(relay.directory.path())
+        .args(["--vault-key-file", "key", "client-config"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let absolute = relay.directory.path().canonicalize().unwrap().join("key");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains(&format!("--vault-key-file '{}'", absolute.display())),
+        "client-config must carry an absolute key path"
+    );
 }

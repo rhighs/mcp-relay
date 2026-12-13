@@ -9,6 +9,9 @@ mod lifecycle;
 #[path = "acceptance/cache.rs"]
 mod cache;
 
+#[path = "acceptance/service.rs"]
+mod service;
+
 use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolRequestParams, GetPromptRequestParams, ReadResourceRequestParams};

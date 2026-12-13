@@ -110,7 +110,12 @@ pub(crate) async fn run() -> Result<()> {
     if !home.is_absolute() {
         bail!("--home must be an absolute path");
     }
-    let key_file = cli.vault_key_file.as_deref();
+    let key_file = cli
+        .vault_key_file
+        .map(std::path::absolute)
+        .transpose()
+        .context("resolve --vault-key-file")?;
+    let key_file = key_file.as_deref();
     let _config_lock = if matches!(
         &cli.command,
         Command::Init { .. } | Command::Add { .. } | Command::Remove { .. }

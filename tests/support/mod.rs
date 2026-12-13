@@ -127,6 +127,16 @@ impl Relay {
         }
     }
 
+    pub(crate) fn terminate(&mut self) -> Child {
+        let child = self.child.take().expect("relay is running");
+        let status = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("kill is available");
+        assert!(status.success(), "SIGTERM delivery failed");
+        child
+    }
+
     pub(crate) async fn client(
         &self,
     ) -> rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig> {

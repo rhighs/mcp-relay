@@ -27,12 +27,16 @@ pub(crate) async fn run(version: Option<&str>, mode: Mode) -> Result<()> {
         executable.display()
     );
 
-    if crate::service::is_installed_binary(&executable)? {
-        crate::service::restart()
-            .await
-            .context("binary updated; background service restart failed")?;
-        println!("Restarted the background service.");
-    }
+    let Some(service) = crate::service::installed_service_binary()? else {
+        return Ok(());
+    };
+    crate::service::copy_binary(&executable, &service)
+        .await
+        .context("binary updated; background service binary replacement failed")?;
+    crate::service::restart()
+        .await
+        .context("binary updated; background service restart failed")?;
+    println!("Restarted the background service at {}.", service.display());
 
     Ok(())
 }

@@ -6,14 +6,8 @@ pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> 
     let config = crate::config::Config::load(home).await?;
     let vault = crate::vault::Vault::open(home, key_file).await?;
     crate::cli::access_token(&vault).await?;
-    let binary = user_home()?.join(".local/bin/mcp-relay");
-    tokio::fs::create_dir_all(binary.parent().context("binary directory missing")?).await?;
-    let current = std::env::current_exe()?;
-    if current != binary {
-        let staged = binary.with_extension("new");
-        tokio::fs::copy(current, &staged).await?;
-        tokio::fs::rename(staged, &binary).await?;
-    }
+    let binary = service_binary()?;
+    copy_binary(&std::env::current_exe()?, &binary).await?;
     let service = definition(&binary, home, key_file)?;
     let path = definition_path()?;
     crate::storage::write_private(&path, service.as_bytes()).await?;
@@ -30,11 +24,8 @@ pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> 
     #[cfg(target_os = "linux")]
     {
         command("systemctl", &["--user", "daemon-reload"]).await?;
-        command(
-            "systemctl",
-            &["--user", "enable", "--now", "mcp-relay.service"],
-        )
-        .await?;
+        command("systemctl", &["--user", "enable", "mcp-relay.service"]).await?;
+        command("systemctl", &["--user", "restart", "mcp-relay.service"]).await?;
     }
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
@@ -68,21 +59,26 @@ pub(crate) async fn restart() -> Result<()> {
 
 pub(crate) async fn uninstall() -> Result<()> {
     #[cfg(target_os = "macos")]
-    command(
+    let _ = command(
         "launchctl",
         &[
             "bootout",
             &format!("{}/to.superaligned.mcp-relay", domain().await?),
         ],
     )
-    .await?;
+    .await;
     #[cfg(target_os = "linux")]
-    command(
+    let _ = command(
         "systemctl",
         &["--user", "disable", "--now", "mcp-relay.service"],
     )
-    .await?;
-    tokio::fs::remove_file(definition_path()?).await?;
+    .await;
+    match tokio::fs::remove_file(definition_path()?).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    #[cfg(target_os = "linux")]
+    command("systemctl", &["--user", "daemon-reload"]).await?;
     println!("Removed service. Configuration and vault were retained.");
     Ok(())
 }
@@ -100,8 +96,36 @@ fn definition_path() -> Result<PathBuf> {
     return Ok(user_home()?.join(".config/systemd/user/mcp-relay.service"));
 }
 
-pub(crate) fn is_installed_binary(binary: &Path) -> Result<bool> {
-    Ok(binary == user_home()?.join(".local/bin/mcp-relay") && definition_path()?.is_file())
+fn service_binary() -> Result<PathBuf> {
+    Ok(user_home()?.join(".local/bin/mcp-relay"))
+}
+
+pub(crate) fn installed_service_binary() -> Result<Option<PathBuf>> {
+    definition_path()?
+        .is_file()
+        .then(service_binary)
+        .transpose()
+}
+
+pub(crate) async fn copy_binary(source: &Path, destination: &Path) -> Result<()> {
+    if same_file(source, destination).await {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(destination.parent().context("binary directory missing")?).await?;
+    let staged = destination.with_extension("new");
+    tokio::fs::copy(source, &staged).await?;
+    tokio::fs::rename(staged, destination).await?;
+    Ok(())
+}
+
+async fn same_file(left: &Path, right: &Path) -> bool {
+    match (
+        tokio::fs::canonicalize(left).await,
+        tokio::fs::canonicalize(right).await,
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 pub(crate) fn definition(binary: &Path, home: &Path, key_file: Option<&Path>) -> Result<String> {
@@ -226,5 +250,21 @@ mod tests {
             assert!(content.contains("/tmp/a &amp; b"));
             assert!(content.contains("KeepAlive"));
         }
+    }
+
+    #[tokio::test]
+    async fn copy_binary_replaces_other_paths_and_skips_the_same_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("bin/mcp-relay");
+        tokio::fs::write(&source, b"new").await.unwrap();
+        copy_binary(&source, &destination).await.unwrap();
+        assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"new");
+        let link = directory.path().join("link");
+        tokio::fs::symlink(&destination, &link).await.unwrap();
+        tokio::fs::write(&destination, b"kept").await.unwrap();
+        copy_binary(&link, &destination).await.unwrap();
+        assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"kept");
+        assert!(!destination.with_extension("new").exists());
     }
 }

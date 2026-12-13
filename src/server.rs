@@ -21,7 +21,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let vault = crate::vault::Vault::open(home, key_file).await?;
     let token = String::from_utf8(crate::cli::access_token(&vault).await?.to_vec())?;
     let gateway = Gateway::new(&config, vault);
-    let shutdown = CancellationToken::new();
+    let mcp_stop = CancellationToken::new();
     let service = StreamableHttpService::new(
         {
             let gateway = gateway.clone();
@@ -29,7 +29,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
         },
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default()
-            .with_cancellation_token(shutdown.child_token())
+            .with_cancellation_token(mcp_stop.child_token())
             .with_max_request_body_bytes(1024 * 1024)
             .with_json_response(true)
             .with_legacy_session_mode(false),
@@ -46,7 +46,8 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
         .await
         .context("bind listener")?;
     tracing::info!(address = %listener.local_addr()?, "relay listening");
-    let stopped = shutdown.clone();
+    let http_stop = CancellationToken::new();
+    let stopped = http_stop.clone();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async move { stopped.cancelled().await })
         .into_future();
@@ -54,14 +55,14 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let result = tokio::select! {
         result = &mut server => result,
         () = signal() => {
-            shutdown.cancel();
+            http_stop.cancel();
             match tokio::time::timeout(Duration::from_secs(10), &mut server).await {
                 Ok(result) => result,
                 Err(_) => { tracing::warn!("forced HTTP shutdown after grace period"); Ok(()) }
             }
         }
     };
-    shutdown.cancel();
+    mcp_stop.cancel();
     gateway.close().await;
     result.context("serve HTTP")
 }
@@ -100,12 +101,19 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(bearer_credentials);
     if !supplied.is_some_and(|supplied| token_matches(token.trim().as_bytes(), supplied.as_bytes()))
     {
         return (StatusCode::UNAUTHORIZED, [("www-authenticate", "Bearer")]).into_response();
     }
     next.run(request).await
+}
+
+fn bearer_credentials(value: &str) -> Option<&str> {
+    let (scheme, credentials) = value.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| credentials.trim_start_matches(' '))
 }
 
 fn token_matches(expected: &[u8], supplied: &[u8]) -> bool {
@@ -122,6 +130,21 @@ mod tests {
         assert!(token_matches(b"secret", b"secret"));
         for invalid in [b"".as_slice(), b"secre", b"secret-extra", b"Secret"] {
             assert!(!token_matches(b"secret", invalid));
+        }
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_allows_extra_spaces() {
+        for header in [
+            "Bearer secret",
+            "bearer secret",
+            "BEARER secret",
+            "Bearer   secret",
+        ] {
+            assert_eq!(bearer_credentials(header), Some("secret"), "{header:?}");
+        }
+        for header in ["Bearer", "Bearersecret", "Basic secret", "Token secret"] {
+            assert_eq!(bearer_credentials(header), None, "{header:?}");
         }
     }
 }

@@ -58,6 +58,9 @@ impl Config {
         if !(1..=256).contains(&self.concurrency) || !(1..=3600).contains(&self.timeout_seconds) {
             bail!("concurrency must be 1–256 and timeout_seconds must be 1–3600");
         }
+        if !self.listen.ip().is_loopback() && !self.listen.ip().is_unspecified() {
+            bail!("listen must be a loopback or unspecified address");
+        }
         if self.upstreams.len() > 64 {
             bail!("at most 64 upstreams are supported");
         }
@@ -128,6 +131,24 @@ mod tests {
             ..Config::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn listen_accepts_only_loopback_or_unspecified_addresses() {
+        for listen in ["127.0.0.1:7811", "[::1]:7811", "0.0.0.0:7811", "[::]:7811"] {
+            let config = Config {
+                listen: listen.parse().unwrap(),
+                ..Config::default()
+            };
+            assert!(config.validate().is_ok(), "rejected {listen}");
+        }
+        for listen in ["192.168.1.5:7811", "[2001:db8::1]:7811"] {
+            let config = Config {
+                listen: listen.parse().unwrap(),
+                ..Config::default()
+            };
+            assert!(config.validate().is_err(), "accepted {listen}");
+        }
     }
 
     #[test]

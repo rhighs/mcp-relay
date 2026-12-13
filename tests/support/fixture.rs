@@ -84,6 +84,14 @@ impl ServerHandler for Fixture {
             )])
             .into());
         }
+        if let Some(delay) = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("delay_ms"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         let value = request
             .arguments
             .map(serde_json::Value::Object)

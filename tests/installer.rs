@@ -106,3 +106,40 @@ fn installer_verifies_and_atomically_replaces_an_existing_binary() {
         "staging files must be cleaned up"
     );
 }
+
+#[test]
+fn installer_removes_its_temp_directory_before_handing_over_to_service_install() {
+    let root = fixture();
+    let temp = root.path().join("tmp");
+    std::fs::create_dir(&temp).unwrap();
+    let log = root.path().join("setup.log");
+    let binary = b"#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MCP_RELAY_TEST_LOG\"\n";
+    std::fs::write(root.path().join("release").join(asset()), binary).unwrap();
+    let checksum = format!("{:x}", Sha256::digest(binary));
+    std::fs::write(
+        root.path().join("release/checksums.txt"),
+        format!("{checksum}  {}\n", asset()),
+    )
+    .unwrap();
+    let output = command(root.path())
+        .env_remove("MCP_RELAY_NO_PROMPT")
+        .env("MCP_RELAY_VAULT_KEY_FILE", root.path().join("key"))
+        .env("MCP_RELAY_TEST_LOG", &log)
+        .env("TMPDIR", &temp)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "installer failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "init\nservice install\n"
+    );
+    assert_eq!(
+        std::fs::read_dir(&temp).unwrap().count(),
+        0,
+        "the download directory must not outlive the installer"
+    );
+}

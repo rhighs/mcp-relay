@@ -143,17 +143,37 @@ pub(crate) fn parse_version(version: &str) -> Result<semver::Version> {
 }
 
 pub(crate) fn platform_asset() -> Result<String> {
-    let os = match std::env::consts::OS {
+    asset_name(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &proc_translated(),
+    )
+}
+
+fn asset_name(os: &str, arch: &str, proc_translated: &[u8]) -> Result<String> {
+    let os = match os {
         "macos" => "darwin",
         "linux" => "linux",
         _ => bail!("updates support macOS and Linux"),
     };
-    let architecture = match std::env::consts::ARCH {
+    let architecture = match arch {
         "aarch64" => "arm64",
+        "x86_64" if os == "darwin" && proc_translated.trim_ascii() == b"1" => "arm64",
         "x86_64" => "x86_64",
         _ => bail!("updates support ARM64 and x86_64"),
     };
     Ok(format!("mcp-relay-{os}-{architecture}"))
+}
+
+fn proc_translated() -> Vec<u8> {
+    if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        return Vec::new();
+    }
+    std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "sysctl.proc_translated"])
+        .output()
+        .map(|output| output.stdout)
+        .unwrap_or_default()
 }
 
 fn checksum(manifest: &str, asset_name: &str) -> Result<String> {
@@ -270,6 +290,28 @@ mod tests {
         assert!(parse_version("v0.2.0").is_ok());
         assert!(parse_version("../../evil").is_err());
         assert!(parse_version("vv0.2.0").is_err());
+    }
+
+    #[test]
+    fn asset_name_prefers_arm64_under_rosetta() {
+        assert_eq!(
+            asset_name("macos", "x86_64", b"1\n").unwrap(),
+            "mcp-relay-darwin-arm64"
+        );
+        assert_eq!(
+            asset_name("macos", "x86_64", b"0\n").unwrap(),
+            "mcp-relay-darwin-x86_64"
+        );
+        assert_eq!(
+            asset_name("macos", "aarch64", b"").unwrap(),
+            "mcp-relay-darwin-arm64"
+        );
+        assert_eq!(
+            asset_name("linux", "x86_64", b"1\n").unwrap(),
+            "mcp-relay-linux-x86_64"
+        );
+        assert!(asset_name("windows", "x86_64", b"").is_err());
+        assert!(asset_name("linux", "riscv64", b"").is_err());
     }
 
     proptest! {

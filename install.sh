@@ -56,7 +56,7 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 
 asset="mcp-relay-${target}"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/mcp-relay-install.XXXXXX")"
 trap 'rm -rf "${tmp}"' EXIT
 
 curl -fsSL "${BASE_URL}/${asset}" -o "${tmp}/${asset}"
@@ -107,4 +107,6 @@ if [ "${os_name}" != "Darwin" ] && [ -z "${MCP_RELAY_VAULT_KEY_FILE:-}" ]; then
 fi
 
 "${INSTALL_DIR}/mcp-relay" init
+rm -rf "${tmp}"
+trap - EXIT
 exec "${INSTALL_DIR}/mcp-relay" service install
