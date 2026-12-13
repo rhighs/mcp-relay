@@ -1,6 +1,3 @@
 [MD013]
 line_length = 100
 code_blocks = false
-
-[per-file-ignores]
-"README.md" = ["MD033", "MD041"]
