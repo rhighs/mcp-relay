@@ -117,7 +117,18 @@ impl Relay {
                 .spawn()
                 .expect("acceptance fixture setup succeeds"),
         );
-        for _ in 0..100 {
+        for _ in 0..400 {
+            if let Some(status) = self
+                .child
+                .as_mut()
+                .and_then(|child| child.try_wait().ok().flatten())
+            {
+                panic!(
+                    "relay exited with {status}: {}",
+                    std::fs::read_to_string(self.directory.path().join("daemon.log"))
+                        .unwrap_or_default()
+                );
+            }
             if reqwest::Client::new()
                 .get(self.endpoint.replace("/mcp", "/health"))
                 .bearer_auth(&self.token)
