@@ -12,13 +12,13 @@ const WRAPPED_DOCUMENT: &str = "mcp-relay://stdio/?uri=fixture%3A%2F%2Fdocument%
 
 const OTHER_DOCUMENT: &str = "mcp-relay://other/?uri=fixture%3A%2F%2Fdocument%3Fx%3D1";
 
-struct Run {
-    code: i32,
-    stdout: String,
-    stderr: String,
+pub(crate) struct Run {
+    pub(crate) code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
-fn run_with(relay: &Relay, args: &[&str], stdin: Option<&str>) -> Run {
+pub(crate) fn run_with(relay: &Relay, args: &[&str], stdin: Option<&str>) -> Run {
     let mut child = relay
         .command()
         .arg("run")
@@ -56,13 +56,13 @@ fn run(relay: &Relay, args: &[&str]) -> Run {
     run_with(relay, args, None)
 }
 
-fn expect(relay: &Relay, args: &[&str], code: i32) -> Run {
+pub(crate) fn expect(relay: &Relay, args: &[&str], code: i32) -> Run {
     let result = run(relay, args);
     assert_eq!(result.code, code, "{args:?}: {}", result.stderr);
     result
 }
 
-async fn started() -> Relay {
+pub(crate) async fn started() -> Relay {
     let mut relay = Relay::with_stdio_fixture().await;
     relay.start().await;
     relay
@@ -224,9 +224,15 @@ async fn run_json_mode_prints_rmcp_types_and_json_errors() {
         serde_json::from_str(&expect(&relay, &["stdio", "--json", "tools"], 0).stdout)
             .expect("ListToolsResult");
     assert!(tools.tools.iter().any(|tool| tool.name == "echo"));
-    let prompt: GetPromptResult =
-        serde_json::from_str(&expect(&relay, &["stdio", "prompt", "--json", "greet"], 0).stdout)
-            .expect("GetPromptResult");
+    let prompt: GetPromptResult = serde_json::from_str(
+        &expect(
+            &relay,
+            &["--json", "stdio", "prompt", "greet", "--name", "x"],
+            0,
+        )
+        .stdout,
+    )
+    .expect("GetPromptResult");
     assert!(!prompt.messages.is_empty());
     let read: ReadResourceResult =
         serde_json::from_str(&expect(&relay, &["--json", "stdio", "read", DOCUMENT], 0).stdout)

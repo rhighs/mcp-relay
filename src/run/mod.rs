@@ -13,15 +13,18 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::{Args, Subcommand};
+use clap::error::ErrorKind;
+use clap::{Args, ColorChoice, Command, FromArgMatches, Subcommand};
 use tokio::time::Instant;
 
 use crate::config::{Config, Upstream};
 use crate::vault::Vault;
 
-pub(crate) use exit::{Exit, Failure, Format, usage};
+pub(crate) use exit::{Exit, Failure, Format, clap_message, usage};
 
 const DEADLINE_MARGIN_SECONDS: u64 = 5;
+
+const MAX_TIMEOUT_SECONDS: u64 = 86_400;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -41,7 +44,8 @@ Ops (MCP method):
   complete <prompt|template> <argument> [<prefix>]  completion/complete
 
 Body: '{\"key\":\"value\"} or - to read stdin; flags override body keys.
-Secrets go only in the stdin body. --json and --timeout go before the op target.
+Secrets go only in the stdin body. --json and --timeout go before SERVER;
+everything after SERVER reaches the op. A server named like an op still works.
 
 Exit codes:
   0  success
@@ -55,21 +59,26 @@ Exit codes:
 130  interrupted";
 
 #[derive(Debug, Args)]
-#[command(after_help = AFTER_HELP, disable_help_subcommand = true)]
+#[command(after_help = AFTER_HELP)]
 pub(crate) struct RunArgs {
-    #[arg(long, global = true, help = "Print one compact JSON line")]
+    #[arg(long, help = "Print one compact JSON line")]
     json: bool,
     #[arg(
         long,
-        global = true,
         value_name = "SECS",
-        help = "Client deadline; defaults to the relay timeout plus 5 seconds"
+        value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_SECONDS),
+        help = "Client deadline, 1-86400; defaults to the relay timeout plus 5 seconds"
     )]
     timeout: Option<u64>,
     #[arg(help = "Configured server; omit to list servers")]
     server: Option<String>,
-    #[command(subcommand)]
-    op: Option<Op>,
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "OP",
+        help = "Op and its arguments; see Ops"
+    )]
+    rest: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -125,36 +134,110 @@ enum Op {
 }
 
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>, args: RunArgs) -> Result<ExitCode> {
-    let config = Config::load(home).await?;
     let format = if args.json {
         Format::Json
     } else {
         Format::Text
     };
-    let outcome = match args.server {
-        None if args.op.is_some() => Err(usage("name a server before the op")),
-        None => {
-            servers(&config, format);
-            Ok(Exit::Success)
-        }
-        Some(server) => {
-            invoke(
-                home,
-                key_file,
-                &config,
-                &server,
-                args.op,
-                format,
-                args.timeout,
-            )
-            .await?
-        }
-    };
+    let outcome = execute(home, key_file, args, format).await;
+    Ok(report(outcome, format))
+}
+
+fn report(outcome: Result<Exit, Failure>, format: Format) -> ExitCode {
     let exit = outcome.unwrap_or_else(|failure| {
         eprintln!("{}", render::failure(&failure, format));
         failure.exit
     });
-    Ok(ExitCode::from(exit.code()))
+    ExitCode::from(exit.code())
+}
+
+fn internal(err: anyhow::Error) -> Failure {
+    Failure::new(Exit::Internal, None, format!("{err:#}"))
+}
+
+fn json_requested(args: &[String]) -> Option<bool> {
+    let mut tokens = args.iter().skip(1);
+    while let Some(token) = tokens.next() {
+        if token == "--home" || token == "--vault-key-file" {
+            tokens.next();
+            continue;
+        }
+        if token.starts_with("--home=") || token.starts_with("--vault-key-file=") {
+            continue;
+        }
+        if token != "run" {
+            return None;
+        }
+        let mut json = false;
+        while let Some(token) = tokens.next() {
+            match token.as_str() {
+                "--json" => json = true,
+                "--timeout" => {
+                    tokens.next();
+                }
+                flag if flag.starts_with('-') => {}
+                _ => break,
+            }
+        }
+        return Some(json);
+    }
+    None
+}
+
+pub(crate) fn argv_failure(err: clap::Error) -> ExitCode {
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let json = match json_requested(&args) {
+        Some(json) if err.use_stderr() => json,
+        _ => err.exit(),
+    };
+    let format = if json { Format::Json } else { Format::Text };
+    report(Err(usage(clap_message(&err))), format)
+}
+
+fn parse_op(server: &str, rest: Vec<String>) -> Result<Option<Op>, clap::Error> {
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let bin = format!("mcp-relay run {server}");
+    let command = Command::new(bin.clone())
+        .bin_name(bin.clone())
+        .subcommand_required(true)
+        .disable_help_subcommand(true)
+        .color(ColorChoice::Never);
+    let matches =
+        Op::augment_subcommands(command).try_get_matches_from(std::iter::once(bin).chain(rest))?;
+    Op::from_arg_matches(&matches).map(Some)
+}
+
+async fn execute(
+    home: &Path,
+    key_file: Option<&Path>,
+    args: RunArgs,
+    format: Format,
+) -> Result<Exit, Failure> {
+    let config = Config::load(home).await.map_err(internal)?;
+    let Some(server) = args.server else {
+        servers(&config, format);
+        return Ok(Exit::Success);
+    };
+    if !config.upstreams.contains_key(&server) {
+        if Op::has_subcommand(&server) {
+            return Err(usage("name a server before the op"));
+        }
+        let names = config.upstreams.keys().map(String::as_str);
+        return Err(ops::unknown("server", &server, names));
+    }
+    let op = match parse_op(&server, args.rest) {
+        Ok(op) => op,
+        Err(err) if err.kind() == ErrorKind::DisplayHelp => {
+            print!("{}", err.render());
+            return Ok(Exit::Success);
+        }
+        Err(err) => return Err(usage(clap_message(&err))),
+    };
+    invoke(home, key_file, &config, &server, op, format, args.timeout).await
 }
 
 fn servers(config: &Config, format: Format) {
@@ -190,18 +273,18 @@ async fn invoke(
     op: Option<Op>,
     format: Format,
     timeout: Option<u64>,
-) -> Result<Result<Exit, Failure>> {
-    if !config.upstreams.contains_key(server) {
-        let names = config.upstreams.keys().map(String::as_str);
-        return Ok(Err(ops::unknown("server", server, names)));
-    }
-
-    let vault = Vault::open(home, key_file).await?;
-    let Some(token) = vault.read("relay-access", "local-access").await? else {
+) -> Result<Exit, Failure> {
+    let vault = Vault::open(home, key_file).await.map_err(internal)?;
+    let Some(token) = vault
+        .read("relay-access", "local-access")
+        .await
+        .map_err(internal)?
+    else {
         let message = "relay access token missing; run mcp-relay init";
-        return Ok(Err(Failure::new(Exit::Unreachable, None, message)));
+        return Err(Failure::new(Exit::Unreachable, None, message));
     };
-    let token = std::str::from_utf8(&token)?;
+    let token = std::str::from_utf8(&token)
+        .map_err(|_| Failure::new(Exit::Internal, None, "relay access token is not UTF-8"))?;
 
     let seconds = timeout.unwrap_or(
         config
@@ -213,16 +296,12 @@ async fn invoke(
     tokio::pin!(interrupt);
 
     let endpoint = crate::cli::endpoint(config);
-    let client = match race(
+    let client = race(
         interrupt.as_mut(),
         deadline,
         client::connect(endpoint, token),
     )
-    .await
-    {
-        Ok(client) => client,
-        Err(failure) => return Ok(Err(failure)),
-    };
+    .await?;
 
     let session = ops::Session {
         client: &client,
@@ -232,7 +311,7 @@ async fn invoke(
     let outcome = race(interrupt.as_mut(), deadline, ops::dispatch(&session, op)).await;
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, client.cancel()).await;
 
-    Ok(outcome)
+    outcome
 }
 
 async fn race<T>(
@@ -271,4 +350,83 @@ pub(crate) async fn stdin() -> Result<String, Failure> {
         return Err(usage(schema::OVERSIZED));
     }
     String::from_utf8(bytes).map_err(|_| usage("body is not UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: RunArgs,
+    }
+
+    fn line(tokens: &[&str]) -> Result<RunArgs, clap::Error> {
+        Line::try_parse_from(std::iter::once("run").chain(tokens.iter().copied())).map(|l| l.args)
+    }
+
+    fn strings(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|token| (*token).to_owned()).collect()
+    }
+
+    #[test]
+    fn flags_after_the_server_reach_the_op() {
+        let args = line(&["fx", "call", "fetch", "--timeout", "30", "--json"]).unwrap();
+        assert!(!args.json);
+        assert_eq!(args.timeout, None);
+        assert_eq!(args.rest, ["call", "fetch", "--timeout", "30", "--json"]);
+        let Some(Op::Call { tool, rest }) = parse_op("fx", args.rest).unwrap() else {
+            panic!("call");
+        };
+        assert_eq!(
+            (tool.as_str(), rest),
+            ("fetch", strings(&["--timeout", "30", "--json"]))
+        );
+        let args = line(&["--json", "--timeout", "9", "fx", "tools"]).unwrap();
+        assert!(args.json);
+        assert_eq!(args.timeout, Some(9));
+    }
+
+    #[test]
+    fn servers_named_like_ops_are_servers() {
+        let args = line(&["call", "tools"]).unwrap();
+        assert_eq!(args.server.as_deref(), Some("call"));
+        assert!(matches!(
+            parse_op("call", args.rest).unwrap(),
+            Some(Op::Tools { tool: None })
+        ));
+        assert!(parse_op("call", Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn timeouts_are_bounded() {
+        for value in ["0", "86401", "18446744073709551615", "-1"] {
+            let err = line(&["--timeout", value, "fx"]).unwrap_err();
+            assert!(!clap_message(&err).contains(value), "{value}");
+        }
+        assert_eq!(
+            line(&["--timeout", "86400", "fx"]).unwrap().timeout,
+            Some(86_400)
+        );
+    }
+
+    #[test]
+    fn json_is_detected_only_for_run_before_the_server() {
+        let cases: [(&[&str], Option<bool>); 6] = [
+            (&["bin", "run", "--json", "--timeout", "0"], Some(true)),
+            (
+                &["bin", "--home", "/h", "run", "--timeout", "0", "--json"],
+                Some(true),
+            ),
+            (&["bin", "--home=/h", "run", "fx", "--json"], Some(false)),
+            (&["bin", "run", "--timeout", "--json"], Some(false)),
+            (&["bin", "add", "run", "--json"], None),
+            (&["bin", "--vault-key-file", "run", "status"], None),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(json_requested(&strings(args)), expected, "{args:?}");
+        }
+    }
 }

@@ -16,17 +16,20 @@ const SCOPE: &str = "dev.mcp-relay/upstream";
 
 const UNREACHABLE: &str = "relay unreachable; run mcp-relay serve or mcp-relay service install";
 
+const LOST: &str = "connection to the relay lost; the call may have taken effect";
+
 const RESTART_HINT: &str = "restart the relay after config changes";
 
 pub(crate) type Client = RunningService<RoleClient, ClientConfig>;
 
-pub(crate) fn unreachable() -> Failure {
+fn unreachable() -> Failure {
     Failure::new(Exit::Unreachable, None, UNREACHABLE)
 }
 
 pub(crate) async fn connect(endpoint: String, token: &str) -> Result<Client, Failure> {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|_| Failure::new(Exit::Internal, None, "HTTP client unavailable"))?;
     let transport = StreamableHttpClientTransport::with_client(
@@ -178,7 +181,9 @@ pub(crate) fn classify(error: ServiceError) -> Failure {
                 _ => Failure::new(Exit::Rejected, code, error.message),
             }
         }
-        ServiceError::TransportSend(_) | ServiceError::TransportClosed => unreachable(),
+        ServiceError::TransportSend(_) | ServiceError::TransportClosed => {
+            Failure::new(Exit::Transient, None, LOST)
+        }
         ServiceError::Timeout { .. } => Failure::new(
             Exit::Transient,
             None,
@@ -235,7 +240,7 @@ mod tests {
             (relay(ErrorCode::INVALID_PARAMS, None), Exit::Rejected),
             (relay(ErrorCode::METHOD_NOT_FOUND, None), Exit::Rejected),
             (relay(ErrorCode::INTERNAL_ERROR, None), Exit::Rejected),
-            (ServiceError::TransportClosed, Exit::Unreachable),
+            (ServiceError::TransportClosed, Exit::Transient),
             (
                 ServiceError::Timeout {
                     timeout: Duration::from_secs(1),

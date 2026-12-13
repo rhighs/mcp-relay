@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use rmcp::model::{
-    ArgumentInfo, CallToolResponse, GetPromptResponse, JsonObject, ReadResourceResponse, Reference,
-    ResourceContents, Tool,
+    ArgumentInfo, CallToolResponse, GetPromptResponse, JsonObject, PromptArgument,
+    ReadResourceResponse, Reference, ResourceContents, Tool,
 };
 use serde::Serialize;
+use serde_json::Value;
 
 use super::client::{self, Client};
 use super::schema::{self, Body, Parsed, Target};
@@ -168,17 +169,6 @@ fn find_tool<'a>(tools: &'a [Tool], name: &str) -> Result<&'a Tool, Failure> {
         .ok_or_else(|| unknown("tool", name, tools.iter().map(|tool| tool.name.as_ref())))
 }
 
-fn fast(rest: &[String]) -> bool {
-    rest.is_empty() || rest == ["-"]
-}
-
-async fn body_only(rest: &[String]) -> Result<JsonObject, Failure> {
-    if rest.is_empty() {
-        return Ok(JsonObject::new());
-    }
-    schema::object(&super::stdin().await?).map_err(usage)
-}
-
 async fn arguments(target: &Target, rest: Vec<String>) -> Result<Option<JsonObject>, Failure> {
     let (flags, body) = match schema::parse(target, rest).map_err(usage)? {
         Parsed::Help(text) => {
@@ -237,15 +227,10 @@ fn tool_target(server: &str, tool: &Tool) -> Target {
 
 async fn call(session: &Session<'_>, name: &str, rest: Vec<String>) -> Result<Exit, Failure> {
     let (client, server) = (session.client, session.server);
-    let arguments = if fast(&rest) {
-        body_only(&rest).await?
-    } else {
-        let tools = client::tools(client, server).await?;
-        let target = tool_target(server, find_tool(&tools, name)?);
-        let Some(arguments) = arguments(&target, rest).await? else {
-            return Ok(Exit::Success);
-        };
-        arguments
+    let tools = client::tools(client, server).await?;
+    let target = tool_target(server, find_tool(&tools, name)?);
+    let Some(arguments) = arguments(&target, rest).await? else {
+        return Ok(Exit::Success);
     };
     let CallToolResponse::Complete(result) = client::call(client, server, name, arguments).await?
     else {
@@ -261,27 +246,22 @@ async fn call(session: &Session<'_>, name: &str, rest: Vec<String>) -> Result<Ex
 
 async fn prompt(session: &Session<'_>, name: &str, rest: Vec<String>) -> Result<Exit, Failure> {
     let (client, server) = (session.client, session.server);
-    let arguments = if fast(&rest) {
-        body_only(&rest).await?
-    } else {
-        let prompts = client::prompts(client, server).await?;
-        let found = prompts
-            .iter()
-            .find(|prompt| prompt.name == name)
-            .ok_or_else(|| unknown("prompt", name, prompts.iter().map(|p| p.name.as_str())))?;
-        let target = Target {
-            usage: format!("mcp-relay run {server} prompt {name}"),
-            about: found.title.clone().unwrap_or_else(|| name.to_owned()),
-            long_about: found.description.clone().unwrap_or_default(),
-            output: Vec::new(),
-            schema: Arc::new(schema::prompt_schema(
-                found.arguments.as_deref().unwrap_or_default(),
-            )),
-        };
-        let Some(arguments) = arguments(&target, rest).await? else {
-            return Ok(Exit::Success);
-        };
-        arguments
+    let prompts = client::prompts(client, server).await?;
+    let found = prompts
+        .iter()
+        .find(|prompt| prompt.name == name)
+        .ok_or_else(|| unknown("prompt", name, prompts.iter().map(|p| p.name.as_str())))?;
+    let target = Target {
+        usage: format!("mcp-relay run {server} prompt {name}"),
+        about: found.title.clone().unwrap_or_else(|| name.to_owned()),
+        long_about: found.description.clone().unwrap_or_default(),
+        output: Vec::new(),
+        schema: Arc::new(prompt_schema(
+            found.arguments.as_deref().unwrap_or_default(),
+        )),
+    };
+    let Some(arguments) = arguments(&target, rest).await? else {
+        return Ok(Exit::Success);
     };
     if let Some((key, _)) = arguments.iter().find(|(_, value)| !value.is_string()) {
         return Err(usage(format!("prompt argument {key} must be a string")));
@@ -293,6 +273,27 @@ async fn prompt(session: &Session<'_>, name: &str, rest: Vec<String>) -> Result<
     };
     emit(session.format, &result, &render::prompt(&result));
     Ok(Exit::Success)
+}
+
+pub(crate) fn prompt_schema(arguments: &[PromptArgument]) -> JsonObject {
+    let properties: JsonObject = arguments
+        .iter()
+        .map(|argument| {
+            let property =
+                serde_json::json!({"type": "string", "description": argument.description});
+            (argument.name.clone(), property)
+        })
+        .collect();
+    let required: Vec<&str> = arguments
+        .iter()
+        .filter(|argument| argument.required == Some(true))
+        .map(|argument| argument.name.as_str())
+        .collect();
+    let mut schema = JsonObject::new();
+    schema.insert("type".into(), "object".into());
+    schema.insert("properties".into(), Value::Object(properties));
+    schema.insert("required".into(), serde_json::json!(required));
+    schema
 }
 
 fn relay_uri(server: &str, uri: &str, wrap: fn(&str, &str) -> String) -> Result<String, Failure> {

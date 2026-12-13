@@ -125,11 +125,20 @@ an `mcp-relay://` URI for the same server. `complete` treats a reference that
 contains `://` as a resource template and anything else as a prompt.
 
 `call TOOL --help` and `prompt NAME --help` build flags from the live schema.
-A body is an inline JSON object, or `-` to read one object from stdin, capped at
-1 MiB; flags override its top-level keys. Required keys are checked after the
-merge, and the upstream validates the rest. `--json` and `--timeout` go before
-the op target. Text output strips the server prefix and prints native URIs;
-`--json` prints one compact line of the MCP result type.
+Flag values may start with `-`, such as `--offset -5`. A body is an inline JSON
+object, or `-` to read one object from stdin; flags override its top-level keys,
+and the merged arguments must leave room for the request envelope within the
+relay's 1 MiB limit. Every call and prompt, including one with no arguments or
+only a stdin body, is looked up and its required keys are checked after the
+merge; the upstream validates the rest.
+
+`--json` and `--timeout` go before SERVER. Everything after SERVER reaches the
+op, so a tool's own `--json` or `--timeout` flag passes through, and a server
+named like an op, such as `call`, still works: `mcp-relay run call tools`.
+`--timeout` takes 1 to 86400 seconds. Text output strips the server prefix and
+prints native URIs; `--json` prints one compact line of the MCP result type,
+and every error, including usage and config failures, as one JSON line on
+stderr.
 
 Secrets never go in arguments. A property marked `writeOnly` or
 `format: password` is refused as a flag and in an inline body; pass it only in a
@@ -148,8 +157,8 @@ Argument values never appear in errors or logs, which name keys only.
 | 2 | usage: unknown server, tool, prompt or flag, bad value, missing argument, secret in argv |
 | 3 | the tool returned `isError: true`; the result is still printed |
 | 4 | rejected by the relay or upstream; not retryable as is |
-| 5 | transient: busy, timeout, cancelled or unavailable; the call may have run |
-| 6 | relay unreachable or unauthorised |
+| 5 | transient: busy, timeout, cancelled, unavailable or connection lost after the session started; the call may have run |
+| 6 | relay unreachable or unauthorised before a session started |
 | 7 | unsupported: task or `input_required` results |
 | 130 | interrupted |
 

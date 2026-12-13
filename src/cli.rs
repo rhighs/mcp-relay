@@ -104,7 +104,10 @@ enum ServiceCommand {
 }
 
 pub(crate) async fn run() -> Result<std::process::ExitCode> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => return Ok(crate::run::argv_failure(err)),
+    };
     let home = cli
         .home
         .or_else(|| {
@@ -297,7 +300,9 @@ fn shell_path(path: &Path) -> String {
 
 pub(crate) async fn health(config: &Config, vault: &Vault) -> Result<()> {
     let token = access_token(vault).await?;
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()?
         .get(endpoint(config).replace("/mcp", "/health"))
         .bearer_auth(std::str::from_utf8(&token)?)
         .timeout(Duration::from_secs(5))

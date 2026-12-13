@@ -1,3 +1,5 @@
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
     Text,
@@ -66,6 +68,37 @@ impl Failure {
 
 pub(crate) fn usage(message: impl Into<String>) -> Failure {
     Failure::new(Exit::Usage, None, message)
+}
+
+fn context(err: &clap::Error, kind: ContextKind) -> Option<String> {
+    match err.get(kind)? {
+        ContextValue::String(val) => Some(val.clone()),
+        ContextValue::Strings(vals) => Some(vals.join(", ")),
+        _ => None,
+    }
+}
+
+pub(crate) fn clap_message(err: &clap::Error) -> String {
+    let arg = context(err, ContextKind::InvalidArg);
+    let mut msg = match (err.kind(), arg) {
+        (ErrorKind::UnknownArgument, Some(arg)) if arg.starts_with("--") => {
+            format!("unknown flag {}", arg.split('=').next().unwrap_or_default())
+        }
+        (ErrorKind::UnknownArgument, _) => "unexpected argument".to_owned(),
+        (ErrorKind::InvalidSubcommand, _) => "unknown op".to_owned(),
+        (ErrorKind::MissingRequiredArgument, Some(arg)) => format!("missing required: {arg}"),
+        (kind, Some(arg)) => format!("{kind}: {arg}"),
+        (kind, None) => kind.to_string(),
+    };
+    if let Some(valid) = context(err, ContextKind::ValidValue) {
+        msg.push_str(&format!("; expected one of: {valid}"));
+    }
+    let suggested = context(err, ContextKind::SuggestedArg)
+        .or_else(|| context(err, ContextKind::SuggestedSubcommand));
+    if let Some(suggested) = suggested {
+        msg.push_str(&format!("; did you mean {suggested}?"));
+    }
+    msg
 }
 
 #[cfg(test)]

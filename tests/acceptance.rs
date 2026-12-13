@@ -21,6 +21,9 @@ mod protocol;
 #[path = "acceptance/run.rs"]
 mod run;
 
+#[path = "acceptance/run_edges.rs"]
+mod run_edges;
+
 use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolRequestParams, GetPromptRequestParams, ReadResourceRequestParams};

@@ -3,7 +3,8 @@ use rmcp::model::{
     ResourceContents, ResourceTemplate, Tool,
 };
 
-use super::schema::{prompt_schema, signature};
+use super::ops::prompt_schema;
+use super::schema::signature;
 use super::{Failure, Format};
 use crate::naming::parse_resource;
 

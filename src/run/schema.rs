@@ -4,12 +4,12 @@ use std::sync::Arc;
 use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgMatches, ColorChoice, Command};
-use rmcp::model::{JsonObject, PromptArgument};
+use rmcp::model::JsonObject;
 use serde_json::Value;
 
-pub(crate) const MAX_BODY: u64 = 1024 * 1024;
+pub(crate) const MAX_BODY: u64 = 1024 * 1024 - 16 * 1024;
 
-pub(crate) const OVERSIZED: &str = "body exceeds 1 MiB";
+pub(crate) const OVERSIZED: &str = "request exceeds the relay's 1 MiB limit";
 
 #[derive(Debug)]
 pub(crate) struct Target {
@@ -85,6 +85,17 @@ fn permits_string(schema: &Value) -> bool {
     }
 }
 
+fn nullable(schema: &Value) -> Option<&Value> {
+    if schema.get("allOf").is_some() || schema.get("$ref").is_some() {
+        return None;
+    }
+    let mut branches = union(schema)
+        .into_iter()
+        .filter(|branch| branch.get("type").and_then(Value::as_str) != Some("null"));
+    let only = branches.next()?;
+    branches.next().is_none().then_some(only)
+}
+
 fn composite(schema: &Value) -> bool {
     ["anyOf", "oneOf", "allOf", "$ref"]
         .into_iter()
@@ -92,6 +103,9 @@ fn composite(schema: &Value) -> bool {
 }
 
 fn scalar(schema: &Value) -> Kind {
+    if let Some(inner) = nullable(schema) {
+        return scalar(inner);
+    }
     let json = Kind::Json {
         permits_string: permits_string(schema),
     };
@@ -108,6 +122,9 @@ fn scalar(schema: &Value) -> Kind {
 }
 
 fn repeated(schema: &Value) -> Option<Kind> {
+    if let Some(inner) = nullable(schema) {
+        return repeated(inner);
+    }
     if composite(schema) || primary(schema) != Some("array") {
         return None;
     }
@@ -215,10 +232,14 @@ fn arg(name: &str, property: &Value, help: String, alias: Option<String>) -> Arg
             .num_args(0..=1)
             .default_missing_value("true")
             .value_parser(["true", "false"]),
-        (Kind::String, Some(choices)) if !choices.is_empty() => arg.value_parser(
-            PossibleValuesParser::new(choices.into_iter().map(PossibleValue::new)),
-        ),
-        _ => arg.value_parser(clap::value_parser!(String)),
+        (Kind::String, Some(choices)) if !choices.is_empty() => arg
+            .allow_hyphen_values(true)
+            .value_parser(PossibleValuesParser::new(
+                choices.into_iter().map(PossibleValue::new),
+            )),
+        _ => arg
+            .allow_hyphen_values(true)
+            .value_parser(clap::value_parser!(String)),
     }
 }
 
@@ -283,11 +304,6 @@ fn after_help(
     lines.join("\n")
 }
 
-fn clap_message(error: &clap::Error) -> String {
-    let rendered = error.render().to_string();
-    rendered.trim_start_matches("error: ").trim_end().to_owned()
-}
-
 pub(crate) fn oversized(length: usize) -> bool {
     u64::try_from(length).map_or(true, |length| length > MAX_BODY)
 }
@@ -322,7 +338,7 @@ pub(crate) fn parse(target: &Target, mut rest: Vec<String>) -> Result<Parsed, St
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
             return Ok(Parsed::Help(error.render().to_string()));
         }
-        Err(error) => return Err(clap_message(&error)),
+        Err(error) => return Err(super::clap_message(&error)),
     };
     let properties = properties(&target.schema);
     if let Some(Body::Inline(inline)) = &body
@@ -372,6 +388,9 @@ pub(crate) fn merge(
     flags: JsonObject,
 ) -> Result<JsonObject, String> {
     body.extend(flags);
+    if serde_json::to_string(&body).map_or(true, |text| oversized(text.len())) {
+        return Err(OVERSIZED.to_owned());
+    }
     let missing: Vec<String> = required(schema)
         .into_iter()
         .filter(|name| !body.contains_key(*name))
@@ -387,27 +406,6 @@ pub(crate) fn merge(
         return Err(format!("missing required: {}", missing.join(", ")));
     }
     Ok(body)
-}
-
-pub(crate) fn prompt_schema(arguments: &[PromptArgument]) -> JsonObject {
-    let properties: JsonObject = arguments
-        .iter()
-        .map(|argument| {
-            let property =
-                serde_json::json!({"type": "string", "description": argument.description});
-            (argument.name.clone(), property)
-        })
-        .collect();
-    let required: Vec<&str> = arguments
-        .iter()
-        .filter(|argument| argument.required == Some(true))
-        .map(|argument| argument.name.as_str())
-        .collect();
-    let mut schema = JsonObject::new();
-    schema.insert("type".into(), "object".into());
-    schema.insert("properties".into(), Value::Object(properties));
-    schema.insert("required".into(), serde_json::json!(required));
-    schema
 }
 
 pub(crate) fn signature(schema: &JsonObject) -> String {
