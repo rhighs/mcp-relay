@@ -11,6 +11,17 @@ negotiation, transport, OAuth, and cancellation. The application targets MCP
 ## Native setup
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.sh | sh
+```
+
+The installer downloads the release binary for macOS or Linux on ARM64 or
+x86_64, verifies it against the release's SHA-256 checksums, and installs it into
+`~/.local/bin`. On macOS it then runs `init` and `service install`. Set
+`MCP_RELAY_NO_PROMPT=1` to install the binary only, `MCP_RELAY_VERSION` to pin a
+release, or `MCP_RELAY_INSTALL_DIR` to choose another directory. To build from a
+checkout instead:
+
+```sh
 cargo install --path . --locked
 mcp-relay init
 mcp-relay add vercel --url https://mcp.vercel.com --auth oauth
