@@ -12,6 +12,7 @@ pub(crate) struct Relay {
     pub directory: tempfile::TempDir,
     pub endpoint: String,
     pub token: String,
+    pub env: Vec<(&'static str, std::ffi::OsString)>,
     child: Option<Child>,
 }
 
@@ -33,6 +34,7 @@ impl Relay {
             directory,
             endpoint: String::new(),
             token: String::new(),
+            env: Vec::new(),
             child: None,
         };
         relay.success(&["init"]);
@@ -79,6 +81,7 @@ impl Relay {
             "AMBIENT_SHOULD_NOT_REACH_UPSTREAM",
             "ambient-secret-fixture",
         );
+        command.envs(self.env.iter().map(|(key, val)| (key, val)));
         command
             .arg("--home")
             .arg(self.directory.path())
@@ -150,6 +153,7 @@ impl Relay {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn terminate(&mut self) -> Child {
         let child = self.child.take().expect("relay is running");
         let status = Command::new("kill")
@@ -194,7 +198,7 @@ impl Relay {
         Path::new(env!("CARGO_BIN_EXE_mcp-relay"))
             .parent()
             .expect("acceptance fixture setup succeeds")
-            .join("examples/fixture")
+            .join(format!("examples/fixture{}", std::env::consts::EXE_SUFFIX))
     }
 }
 

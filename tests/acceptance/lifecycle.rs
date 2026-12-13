@@ -268,6 +268,7 @@ async fn provider_error_text_reaches_the_client_but_never_the_daemon_log() {
     client.cancel().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn shutdown_drains_in_flight_requests_before_exiting() {
     let mut relay = Relay::new().await;
@@ -325,10 +326,19 @@ async fn relative_vault_key_file_is_resolved_before_it_is_written() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let absolute = relay.directory.path().canonicalize().unwrap().join("key");
+    let (absolute, quote) = if cfg!(windows) {
+        (relay.directory.path().join("key"), '"')
+    } else {
+        (
+            relay.directory.path().canonicalize().unwrap().join("key"),
+            '\'',
+        )
+    };
     assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains(&format!("--vault-key-file '{}'", absolute.display())),
+        String::from_utf8_lossy(&output.stdout).contains(&format!(
+            "--vault-key-file {quote}{}{quote}",
+            absolute.display()
+        )),
         "client-config must carry an absolute key path"
     );
 }

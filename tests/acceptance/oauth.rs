@@ -158,7 +158,7 @@ async fn oauth_pkce_rejects_wrong_state_persists_encrypted_and_refreshes_after_r
     let mut command = tokio::process::Command::from(relay.command());
     let mut child = command
         .args(["auth", "login", "oauth"])
-        .env("BROWSER", "/usr/bin/true")
+        .env("BROWSER", browser())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -231,4 +231,14 @@ async fn oauth_pkce_rejects_wrong_state_persists_encrypted_and_refreshes_after_r
     client.cancel().await.unwrap();
     server.abort();
     let _ = server.await;
+}
+
+fn browser() -> std::path::PathBuf {
+    if cfg!(windows) {
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is set"))
+            .join("System32")
+            .join("whoami.exe")
+    } else {
+        "/usr/bin/true".into()
+    }
 }
