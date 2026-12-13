@@ -1,6 +1,6 @@
 [package]
 name = "mcp-relay"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.93"
 license = "Apache-2.0"
@@ -40,55 +40,47 @@ lto = "thin"
 strip = true
 
 [lints.rust]
-unsafe_op_in_unsafe_fn = "warn"          # each unsafe operation needs its own block
-missing_debug_implementations = "warn"   # every public type implements Debug
-missing_docs = "warn"                    # [lib] document every public item
-unreachable_pub = "warn"                 # a pub item that is not actually exported
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
 [lints.clippy]
-# Panics: return errors, and give every intentional panic a reason.
-unwrap_used = "warn"                     # use ?, or expect("why this cannot fail")
-expect_used = "allow"                    # expect with a reason is the sanctioned form
-panic_in_result_fn = "warn"              # a function returning Result should not also panic
-missing_panics_doc = "warn"              # [lib] document reachable panics under # Panics
-missing_errors_doc = "warn"              # [lib] document failures under # Errors
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+missing_panics_doc = "warn"
+missing_errors_doc = "warn"
 
-# Suppressions must explain themselves and expire when no longer needed.
-allow_attributes = "warn"                # prefer #[expect] over #[allow]
-allow_attributes_without_reason = "warn" # every suppression says why
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 
-# Unsafe must be justified.
-undocumented_unsafe_blocks = "warn"      # // SAFETY: on every unsafe block
-multiple_unsafe_ops_per_block = "warn"   # one unsafe operation per block
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
 
-# API shape.
-fn_params_excessive_bools = "warn"       # bool parameters: use an enum or two methods
-struct_excessive_bools = "warn"          # many bool fields: use an enum or bitflags
-clone_on_ref_ptr = "warn"                # write Rc::clone(&x) so a cheap clone is visible
-redundant_clone = "warn"                 # a clone whose original is never used again
-rc_buffer = "warn"                       # Rc<String> / Rc<Vec<T>>: use Rc<str> / Rc<[T]>
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
 
-# Idioms.
-string_add = "warn"                      # build strings with format! or push_str, not +
-wildcard_imports = "warn"                # no glob imports (use super::* in tests is allowed)
+string_add = "warn"
+wildcard_imports = "warn"
 
-# Output and debugging leftovers.
 dbg_macro = "warn"
 todo = "warn"
-print_stdout = "allow"                    # [lib] libraries log, they do not print
-print_stderr = "allow"                    # [lib] libraries log, they do not print
+print_stdout = "allow"
+print_stderr = "allow"
 
-# Casts that silently lose information.
-as_conversions = "warn"                  # prefer From / TryFrom
+as_conversions = "warn"
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 
-# Noise, or deliberate exceptions to a broader lint.
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
-module_inception = "allow"               # a leaf module named after its main item is fine
-enum_glob_use = "allow"                  # use Enum::* inside a function that matches on it
+module_inception = "allow"
+enum_glob_use = "allow"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", default-features = false, features = ["apple-native"] }
