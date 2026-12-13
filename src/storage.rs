@@ -212,7 +212,10 @@ pub(crate) async fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
-            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => {
+            Err(error)
+                if error.kind() != std::io::ErrorKind::WouldBlock
+                    && error.raw_os_error() != fs2::lock_contended_error().raw_os_error() =>
+            {
                 return Err(error.into());
             }
             Err(_) if tokio::time::Instant::now() >= deadline => break,
