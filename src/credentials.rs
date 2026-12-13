@@ -125,6 +125,15 @@ pub(crate) fn valid_env_name(name: &str) -> Result<()> {
         "LANG",
         "LD_PRELOAD",
         "DYLD_INSERT_LIBRARIES",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
     ]
     .contains(&name)
     {
