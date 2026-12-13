@@ -12,7 +12,7 @@ use crate::vault::Vault;
 #[derive(Debug, Parser)]
 #[command(
     version,
-    about = "One local MCP endpoint for your agents and SDKs",
+    about = "A local MCP server aggregator for all your agents",
     after_help = "Quick start:\n  mcp-relay init\n  mcp-relay add vercel --url https://mcp.vercel.com --auth oauth\n  mcp-relay auth login vercel\n  mcp-relay service install\n  mcp-relay doctor"
 )]
 struct Cli {

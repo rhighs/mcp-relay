@@ -1,9 +1,27 @@
-# mcp-relay
+<h1 align="center">mcp-relay</h1>
 
-One local MCP endpoint for all your agents. Log in to your MCP servers once, and every harness and
-SDK on your machine can use them.
+<p align="center">
+  <b>A local MCP server aggregator for all your agents.</b><br>
+  Log in to your MCP servers once. Every harness, SDK, and shell script on your machine then uses
+  them through one endpoint, with credentials kept in an encrypted vault.
+</p>
 
-[Setup](docs/setup.md) · [Architecture](docs/architecture.md) · [Validation](docs/validation.md)
+<p align="center">
+  <a href="https://github.com/rhighs/mcp-relay/actions/workflows/check.yaml"><img alt="Check" src="https://github.com/rhighs/mcp-relay/actions/workflows/check.yaml/badge.svg"></a>
+  <a href="https://github.com/rhighs/mcp-relay/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/rhighs/mcp-relay"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="Rust 1.93+" src="https://img.shields.io/badge/rust-1.93%2B-orange">
+  <img alt="macOS and Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey">
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#add-servers">Add servers</a> ·
+  <a href="#connect-agents">Connect agents</a> ·
+  <a href="#call-tools-from-a-shell">Shell</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#protocol-support">Protocol</a>
+</p>
 
 ## Install
 
@@ -11,26 +29,60 @@ SDK on your machine can use them.
 curl -fsSL https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.sh | sh
 ```
 
-macOS and Linux. On macOS this also creates the vault and starts the background service; Linux
-needs a key file first, see [setup](docs/setup.md). Update with `mcp-relay update`.
+The installer downloads the release binary for your platform, checks its SHA-256 checksum, and
+installs it to `~/.local/bin`. On macOS it also creates the vault and starts the background
+service. Update with `mcp-relay update`.
 
-## Agent setup prompt
+> [!NOTE]
+> Linux keeps the vault key in a separate file. Create it before setup:
+>
+> ```sh
+> mcp-relay keygen --out ~/.config/mcp-relay.key
+> export MCP_RELAY_VAULT_KEY_FILE=~/.config/mcp-relay.key
+> mcp-relay init && mcp-relay service install
+> ```
+
+<details>
+<summary>Installer options, building from source, and Docker</summary>
+
+| Variable | Effect |
+| --- | --- |
+| `MCP_RELAY_NO_PROMPT=1` | install the binary only, skip setup |
+| `MCP_RELAY_VERSION=v0.3.0` | install a specific release |
+| `MCP_RELAY_INSTALL_DIR=DIR` | install somewhere other than `~/.local/bin` |
+
+From a checkout:
+
+```sh
+cargo install --path . --locked
+mcp-relay init
+mcp-relay service install
+```
+
+With Docker, using separate volumes for the key and the data:
+
+```sh
+docker build -t mcp-relay:local .
+docker compose run --rm init
+docker compose up -d
+docker compose exec relay status
+```
+
+The container runs as an unprivileged user on a read-only filesystem and publishes the port on
+loopback only. Browser OAuth logins need the native CLI, because the container cannot receive the
+browser callback.
+
+</details>
+
+### Agent setup prompt
+
+Paste this into any coding agent:
 
 ```text
 Install mcp-relay with `curl -fsSL https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.sh | sh`, add the MCP servers I name with `mcp-relay add`, and tell me which `mcp-relay auth` commands to run myself. Never ask me for a secret. Then run `mcp-relay service restart` and `mcp-relay doctor`, and connect my harness.
 ```
 
-## Features
-
-- One endpoint for HTTP and stdio servers, with tools namespaced by server.
-- OAuth, bearer, and environment secrets, stored in an encrypted vault.
-- A background service that starts at login and restarts after a crash.
-- Loopback only; your clients' credentials are never forwarded upstream.
-- `mcp-relay run` calls any tool from a shell, with flags built from its schema.
-
-## Examples
-
-### Add servers
+## Add servers
 
 ```sh
 mcp-relay add vercel --url https://mcp.vercel.com --auth oauth
@@ -45,43 +97,124 @@ mcp-relay service restart
 mcp-relay doctor
 ```
 
-### Connect agents
+HTTP servers use OAuth or a bearer token. Local servers run as a command, with secrets passed as
+environment variables via `auth set NAME --env VAR`. Use `mcp-relay list` and
+`mcp-relay remove NAME` to manage them.
+
+> [!TIP]
+> Secret prompts are masked. In scripts, pipe the secret in with `auth set NAME --stdin`.
+> Secrets are never accepted as arguments.
+
+## Connect agents
 
 ```sh
 mcp-relay client-config >> ~/.codex/config.toml
+
 claude mcp add --transport http relay http://127.0.0.1:7811/mcp \
   --header "Authorization: $(mcp-relay credential-header | jq -r .Authorization)"
 ```
 
-Codex fetches the bearer from the vault on each start. The Claude Code entry stores it in Claude's
-config. Any other MCP client or SDK uses `http://127.0.0.1:7811/mcp` with the header from
-`mcp-relay credential-header`. Tools appear as `github__list_issues`, `files__list_directory`.
+Any other MCP client or SDK connects to `http://127.0.0.1:7811/mcp` with the header printed by
+`mcp-relay credential-header`. Tools are prefixed with their server name, for example
+`github__list_issues` and `files__list_directory`.
 
-### Use tools from a shell
+> [!IMPORTANT]
+> The Codex entry reads the token from the vault on each start. The Claude Code entry stores the
+> token in Claude's config, so keep that file private.
+
+## Call tools from a shell
+
+`mcp-relay run` turns every MCP tool into a command, for scripts and for agents without MCP
+support. Flags come from each tool's input schema.
 
 ```sh
-mcp-relay run                                    # configured servers
-mcp-relay run github tools                       # tools with their arguments
-mcp-relay run github call list_issues --help     # flags generated from the tool's schema
+mcp-relay run                                     # list configured servers
+mcp-relay run github tools                        # list a server's tools and their arguments
+mcp-relay run github call list_issues --help      # show one tool's flags
 mcp-relay run github call list_issues --owner rhighs --repo mcp-relay
-mcp-relay run files call list_directory --path /Users/me/notes
-mcp-relay run --json github call get_me | jq -r '.content[0].text'
-echo '{"owner":"rhighs","repo":"mcp-relay"}' | mcp-relay run github call list_issues -
+mcp-relay run --json github call get_me           # print the raw MCP result as JSON
 ```
 
-Secrets go in a stdin body, never in flags. Exit codes are stable for scripts and agents:
+Pass arguments as flags, as a JSON object, or as a JSON object on stdin. Flags override keys in
+the JSON:
 
 ```sh
-mcp-relay run github call get_me
-case $? in
-  0) ;;
-  3) echo "the tool returned an error" ;;
-  4) echo "the server rejected the call" ;;
-  5) echo "transient failure; the call may have run" ;;
-  6) echo "start the relay: mcp-relay service install" ;;
-esac
+mcp-relay run github call list_issues '{"owner":"rhighs"}' --repo mcp-relay
+pass show github/token | jq -R '{token: .}' | mcp-relay run demo call login -
 ```
 
-The full grammar and exit-code table are in [setup](docs/setup.md#use-tools-from-a-shell).
+> [!WARNING]
+> Arguments marked as secrets in a tool's schema are refused as flags and inline JSON. Send them
+> on stdin, as in the second example.
 
-Apache-2.0 licensed. No telemetry.
+Other operations: `prompts`, `prompt NAME`, `resources`, `templates`, `read URI`, and
+`complete REF ARG [PREFIX]`. `--json` and `--timeout SECS` go before the server name.
+
+Each failure has its own exit code, so scripts can react without parsing output:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | success |
+| `1` | local failure, such as reading the config or vault |
+| `2` | bad usage: unknown server, tool or flag, or a missing argument |
+| `3` | the tool ran and reported an error; its output is still printed |
+| `4` | the server rejected the call; retrying won't help |
+| `5` | timeout or dropped connection; the call may have run |
+| `6` | the relay isn't running; start it with `mcp-relay service install` |
+| `7` | the tool needs interactive input, which `run` cannot provide |
+| `130` | interrupted |
+
+## Security
+
+- **Loopback only.** The relay listens on `127.0.0.1:7811`, requires its bearer token, and rejects
+  browser requests.
+- **Encrypted vault.** Credentials are stored with XChaCha20-Poly1305 under `~/.config/mcp-relay`.
+  On macOS the key lives in the Keychain; on Linux and in containers it is a separate key file.
+- **Nothing forwarded.** Your clients' credentials never reach upstream servers, and local servers
+  only see `PATH`, `HOME`, `TMPDIR`, `LANG`, and their own secrets.
+- **Single user.** Anyone with the relay token can use every configured server. It is a personal
+  gateway, not a multi-tenant one.
+
+## Protocol support
+
+mcp-relay targets MCP `2026-07-28` on the official
+[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) SDK and negotiates older revisions.
+
+| Supported | Not supported |
+| --- | --- |
+| HTTP and stdio servers | tasks |
+| tools, prompts, resources, and resource templates | subscriptions and list-changed notifications |
+| completion | server-to-client requests from MCP 2025-11-25 |
+| progress notifications | logging |
+| elicitation, sampling, and roots as `input_required` | server instructions |
+| OAuth with discovery, dynamic registration, PKCE, and refresh | |
+
+<details>
+<summary>How requests are routed</summary>
+
+- Catalogues query every server in parallel. A slow or broken server is left out and logged, and
+  the others still answer.
+- Resources are addressed as `mcp-relay://SERVER/?uri=URI` and templates as
+  `mcp-relay://SERVER/raw/TEMPLATE`.
+- Server errors keep their JSON-RPC code. Messages are cleaned and capped at 512 characters.
+- A server that crashes reconnects on the next request. Calls are never retried automatically.
+- Default limits: 32 concurrent operations, 60 seconds per operation, 1 MiB per request, and 64
+  servers.
+
+</details>
+
+## Development
+
+```sh
+scripts/check
+```
+
+The check runs the comment ban, formatting, Clippy, the unit, property, and acceptance tests,
+Markdown and workflow linting, and `cargo deny`. CI runs it on Linux and macOS, plus a container
+smoke test. It needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),
+[rumdl](https://github.com/rvben/rumdl), [ast-grep](https://ast-grep.github.io), and
+[actionlint](https://github.com/rhysd/actionlint).
+
+---
+
+<p align="center"><sub>MIT licensed. No telemetry.</sub></p>

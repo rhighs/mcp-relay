@@ -3,9 +3,9 @@ name = "mcp-relay"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.93"
-license = "Apache-2.0"
+license = "MIT"
 repository = "https://github.com/rhighs/mcp-relay"
-description = "A local MCP gateway with one endpoint for agents and SDKs"
+description = "A local MCP server aggregator for all your agents"
 
 [dependencies]
 anyhow = "1"
