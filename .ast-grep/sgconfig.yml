@@ -1,0 +1,6 @@
+ruleDirs:
+  - rules
+languageGlobs:
+  bash:
+    - "scripts/check"
+    - "scripts/container-check"

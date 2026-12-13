@@ -1,5 +1,3 @@
-//! Acceptance tests against real local HTTP and stdio MCP servers.
-
 mod support;
 
 #[path = "acceptance/oauth.rs"]

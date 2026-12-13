@@ -1,17 +1,27 @@
-//! Mechanical repository boundaries and tests of the guards themselves.
-
 use std::path::{Path, PathBuf};
 
 const MODULE_LINES: usize = 400;
 
-// Protocol, HTTP, CLI, encryption, secure storage, async ownership, and diagnostics
-// need distinct reviewed crates; replacing them with home-grown code was rejected.
 const RUNTIME_DEPENDENCIES: usize = 24;
 
+const TOML_FILES: [&str; 5] = [
+    "Cargo.toml",
+    "clippy.toml",
+    "deny.toml",
+    "rust-toolchain.toml",
+    ".rumdl.toml",
+];
+
 fn module_size(text: &str) -> Result<(), &'static str> {
-    // Count formatted non-blank lines, including comments, so spacing is free.
     if text.lines().filter(|line| !line.trim().is_empty()).count() > MODULE_LINES {
         return Err("GEN-EP-006: module exceeds 400 non-blank lines");
+    }
+    Ok(())
+}
+
+fn toml_comments(text: &str) -> Result<(), &'static str> {
+    if text.lines().any(|line| line.trim_start().starts_with('#')) {
+        return Err("GEN-CS-001: TOML files contain no comment lines");
     }
     Ok(())
 }
@@ -45,6 +55,7 @@ fn dependency_count(manifest: &toml::Value) -> Result<(), &'static str> {
 
 fn gate(text: &str) -> Result<(), String> {
     for required in [
+        "ast-grep scan",
         "cargo fmt --check",
         "cargo clippy",
         "cargo check",
@@ -98,6 +109,13 @@ fn repository_invariants_are_present_and_valid() {
             );
         }
     }
+    for path in TOML_FILES {
+        let text = std::fs::read_to_string(path).expect("TOML file is readable");
+        assert!(
+            toml_comments(&text).is_ok(),
+            "{path} contains a comment line"
+        );
+    }
     let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
     assert!(dependency_count(&manifest).is_ok());
     assert!(gate(include_str!("../scripts/check")).is_ok());
@@ -111,6 +129,13 @@ fn module_guard_enforces_both_sides_of_the_boundary() {
     assert!(module_size(&"line\n".repeat(MODULE_LINES)).is_ok());
     assert!(module_size(&"line\n\n  \n\t\n".repeat(MODULE_LINES)).is_ok());
     assert!(module_size(&"line\n".repeat(MODULE_LINES + 1)).is_err());
+}
+
+#[test]
+fn toml_comment_guard_rejects_comment_lines_only() {
+    assert!(toml_comments("key = \"#value\"\n[table]\nname = 1 \n").is_ok());
+    assert!(toml_comments("# heading\nkey = 1\n").is_err());
+    assert!(toml_comments("key = 1\n    # indented\n").is_err());
 }
 
 #[test]
@@ -137,5 +162,6 @@ fn missing_commented_or_ignored_gate_steps_are_rejected() {
     assert!(gate(valid).is_ok());
     assert!(gate("").is_err());
     assert!(gate(&valid.replace("cargo deny", "# cargo deny")).is_err());
+    assert!(gate(&valid.replace("ast-grep scan", "# ast-grep scan")).is_err());
     assert!(gate(&format!("{valid}\ntrue || true")).is_err());
 }

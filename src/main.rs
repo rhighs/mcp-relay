@@ -1,5 +1,3 @@
-//! A local, authenticated MCP gateway for agents and SDKs.
-
 mod catalogue;
 mod cli;
 mod config;

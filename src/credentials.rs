@@ -9,7 +9,7 @@ use crate::vault::Vault;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AuthCommand {
-    /// Authorize an OAuth server in a browser.
+    #[command(about = "Authorize an OAuth server in a browser")]
     Login {
         name: String,
         #[arg(long)]
@@ -17,7 +17,7 @@ pub(crate) enum AuthCommand {
         #[arg(long)]
         scope: Vec<String>,
     },
-    /// Enter a bearer token using a masked prompt, never an argument.
+    #[command(about = "Enter a bearer token using a masked prompt, never an argument")]
     Set {
         name: String,
         #[arg(long)]
@@ -25,7 +25,7 @@ pub(crate) enum AuthCommand {
         #[arg(long)]
         stdin: bool,
     },
-    /// Delete local credentials; provider-side grants are not revoked.
+    #[command(about = "Delete local credentials; provider-side grants are not revoked")]
     Logout { name: String },
 }
 

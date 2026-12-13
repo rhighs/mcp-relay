@@ -43,7 +43,6 @@ strip = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 missing_debug_implementations = "warn"
-missing_docs = "warn"
 unreachable_pub = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
@@ -51,13 +50,10 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 expect_used = "allow"
 panic_in_result_fn = "warn"
-missing_panics_doc = "warn"
-missing_errors_doc = "warn"
 
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 
-undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
 
 fn_params_excessive_bools = "warn"

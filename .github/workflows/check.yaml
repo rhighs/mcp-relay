@@ -10,13 +10,34 @@ jobs:
   rust:
     strategy:
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - os: ubuntu-24.04
+            ast-grep-asset: app-x86_64-unknown-linux-gnu.zip
+            ast-grep-sha256: 22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47
+          - os: macos-15
+            ast-grep-asset: app-aarch64-apple-darwin.zip
+            ast-grep-sha256: 7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy
       - run: cargo install cargo-deny --version 0.19.0 --locked
       - run: cargo install rumdl --version 0.1.42 --locked
+      - name: Install pinned ast-grep
+        env:
+          ASSET: ${{ matrix.ast-grep-asset }}
+          SHA256: ${{ matrix.ast-grep-sha256 }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/$ASSET" -o "$tmp/ast-grep.zip"
+          printf '%s  %s\n' "$SHA256" "$tmp/ast-grep.zip" | shasum -a 256 -c -
+          unzip -q "$tmp/ast-grep.zip" -d "$tmp/bin"
+          chmod +x "$tmp/bin/ast-grep"
+          mkdir -p "$HOME/.local/bin"
+          mv "$tmp/bin/ast-grep" "$HOME/.local/bin/ast-grep"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: stable

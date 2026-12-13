@@ -167,6 +167,7 @@ limits, not measured throughput claims.
 ```sh
 cargo install cargo-deny --version 0.19.0 --locked
 cargo install rumdl --version 0.1.42 --locked
+cargo install ast-grep --version 0.51.3 --locked
 go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 export PATH="$(go env GOPATH)/bin:$PATH"
 scripts/check
@@ -174,8 +175,8 @@ docker build -t mcp-relay:local .
 scripts/container-check
 ```
 
-The gate checks formatting, Clippy, default/minimal feature builds, real HTTP/stdio
-acceptance, property tests, structural guards, documentation, licences, and
-dependency advisories. CI uses the same gate on Linux and macOS and a separate
-container smoke lane. See [validation](validation.md) for tested and unverified
-platform behaviour.
+The gate rejects code comments with ast-grep, then checks formatting, Clippy,
+default/minimal feature builds, real HTTP/stdio acceptance, property tests,
+structural guards, documentation, licences, and dependency advisories. CI uses
+the same gate on Linux and macOS and a separate container smoke lane. See
+[validation](validation.md) for tested and unverified platform behaviour.

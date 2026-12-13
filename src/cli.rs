@@ -26,21 +26,25 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Download and verify a release, replace this binary, and restart its service.
+    #[command(
+        about = "Download and verify a release, replace this binary, and restart its service"
+    )]
     Update {
         #[arg(long)]
         check: bool,
         #[arg(long)]
         version: Option<String>,
     },
-    /// Create configuration and an encrypted vault without replacing existing state.
+    #[command(
+        about = "Create configuration and an encrypted vault without replacing existing state"
+    )]
     Init {
         #[arg(long)]
         listen: Option<std::net::SocketAddr>,
     },
-    /// Run the daemon in the foreground, container, or OS service.
+    #[command(about = "Run the daemon in the foreground, container, or OS service")]
     Serve,
-    /// Register a server. Restart the service after configuration changes.
+    #[command(about = "Register a server. Restart the service after configuration changes")]
     Add {
         name: String,
         #[arg(long, conflicts_with = "command", required_unless_present = "command")]
@@ -52,30 +56,30 @@ enum Command {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Remove a server and its locally stored credentials.
+    #[command(about = "Remove a server and its locally stored credentials")]
     Remove { name: String },
-    /// List configured servers without displaying secrets.
+    #[command(about = "List configured servers without displaying secrets")]
     List,
-    /// Check the daemon and upstreams with read-only protocol requests.
+    #[command(about = "Check the daemon and upstreams with read-only protocol requests")]
     Doctor,
-    /// Check the running daemon.
+    #[command(about = "Check the running daemon")]
     Status,
-    /// Manage encrypted upstream credentials.
+    #[command(about = "Manage encrypted upstream credentials")]
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
     },
-    /// Generate a container master-key file; mount separately from the vault.
+    #[command(about = "Generate a container master-key file; mount separately from the vault")]
     Keygen {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Install or control the native background service.
+    #[command(about = "Install or control the native background service")]
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
     },
-    /// Print a Codex configuration snippet without embedded credentials.
+    #[command(about = "Print a Codex configuration snippet without embedded credentials")]
     ClientConfig,
     #[command(hide = true)]
     CredentialHeader,

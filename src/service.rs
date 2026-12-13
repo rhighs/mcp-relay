@@ -185,7 +185,6 @@ async fn bootstrap(domain: &str, path: &str) -> Result<()> {
         match command("launchctl", &["bootstrap", domain, path]).await {
             Ok(()) => return Ok(()),
             Err(_) if started.elapsed() < std::time::Duration::from_secs(5) => {
-                // bootout acknowledges before launchd finishes releasing the job.
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             Err(error) => return Err(error),

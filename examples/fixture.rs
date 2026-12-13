@@ -1,5 +1,3 @@
-//! A local stdio MCP server used by the acceptance suite.
-
 #[path = "../tests/support/fixture.rs"]
 mod fixture;
 
