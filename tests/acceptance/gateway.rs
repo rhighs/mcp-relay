@@ -112,7 +112,11 @@ async fn list_requests_scope_to_one_upstream_and_report_its_failure() {
     let mut relay = Relay::with_stdio_fixture().await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
     relay.add_http("dead", &format!("http://{address}/mcp"));
     relay.start().await;
     let client = relay.client().await;
