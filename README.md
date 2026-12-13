@@ -78,8 +78,8 @@ Install and set up mcp-relay as my single local MCP endpoint:
 mcp-relay add vercel --url https://mcp.vercel.com --auth oauth
 mcp-relay auth login vercel
 
-mcp-relay add endurance --url https://end.superaligned.to/api/mcp --auth bearer
-mcp-relay auth set endurance
+mcp-relay add github --url https://api.githubcopilot.com/mcp/ --auth bearer
+mcp-relay auth set github
 
 mcp-relay add local --command /absolute/path/to/mcp-server -- --some-argument
 mcp-relay auth set local --env PROVIDER_API_KEY
@@ -131,4 +131,5 @@ console.log((await client.listTools()).tools.map((tool) => tool.name));
 - [docs/validation.md](docs/validation.md): What the automated and live checks cover, and known
   platform limits.
 
-No telemetry. Apache-2.0 licensed; see [LICENSE](LICENSE).
+Contributions are welcome; run `scripts/check` before opening a pull request. No telemetry.
+Apache-2.0 licensed; see [LICENSE](LICENSE).

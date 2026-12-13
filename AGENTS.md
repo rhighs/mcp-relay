@@ -1,10 +1,10 @@
 # Agent instructions
 
-Follow `superaligned-to/guidelines`: general/code-style,
-general/engineering-practices, and general/rust. Canonical checkout:
-`../guidelines`. Read the standards before changing code.
+Run `scripts/check` before finishing; it is the same gate CI runs. Code carries no
+comments; put explanations in names, types, tests, or the commit message. Use
+single-line conventional commit messages.
 
-Run `scripts/check` before finishing. Keep protocol handling in rmcp; do not
-implement a competing JSON-RPC stack. Never log credentials or forward client
-authorization to upstreams. Do not change live DNS, deploy projects, or call
-mutating upstream tools as tests.
+Keep protocol handling in rmcp; do not implement a competing JSON-RPC stack. Never
+log credentials or forward client authorization to upstreams. Do not call
+mutating upstream tools as tests. Modules stay under 400 non-blank lines and
+runtime dependencies under the ceiling enforced by `tests/guards.rs`.

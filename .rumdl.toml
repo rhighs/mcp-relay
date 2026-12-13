@@ -2,6 +2,5 @@
 line_length = 100
 code_blocks = false
 
-# The requested Nevermem-style banner and centered heading use HTML in README only.
 [per-file-ignores]
 "README.md" = ["MD033", "MD041"]

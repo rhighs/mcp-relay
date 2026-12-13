@@ -53,8 +53,8 @@ credentials. Restart only when clients are idle; interrupted calls are not repla
 ```sh
 mcp-relay add namecheap --url https://mcp.namecheap.com/mcp --auth oauth
 mcp-relay auth login namecheap
-mcp-relay add endurance --url https://end.superaligned.to/api/mcp --auth bearer
-mcp-relay auth set endurance
+mcp-relay add github --url https://api.githubcopilot.com/mcp/ --auth bearer
+mcp-relay auth set github
 mcp-relay add local --command /absolute/path/to/mcp-server -- --some-argument
 mcp-relay auth set local --env PROVIDER_API_KEY
 mcp-relay list
@@ -87,7 +87,7 @@ parse its JSON in memory. That command deliberately emits a credential: do not
 log its output or put it in source control. Clients without HTTP support need a
 transport adapter; the daemon itself exposes HTTP only.
 
-Tools and prompts are namespaced: `vercel__list_teams`, `endurance__ticket_get`.
+Tools and prompts are namespaced: `vercel__list_teams`, `github__list_issues`.
 Resources receive reversible `mcp-relay://SERVER/?uri=…` identifiers. Each client
 retains its own approval policy. Possession of the local bearer grants access to
 all configured upstreams; this is a single-user gateway, not a tenant boundary.
@@ -174,9 +174,7 @@ docker build -t mcp-relay:local .
 scripts/container-check
 ```
 
-The gate follows the Rust, code-style, and engineering-practices standards in
-[`superaligned-to/guidelines`](https://github.com/superaligned-to/guidelines).
-It checks formatting, Clippy, default/minimal feature builds, real HTTP/stdio
+The gate checks formatting, Clippy, default/minimal feature builds, real HTTP/stdio
 acceptance, property tests, structural guards, documentation, licences, and
 dependency advisories. CI uses the same gate on Linux and macOS and a separate
 container smoke lane. See [validation](validation.md) for tested and unverified
