@@ -5,9 +5,10 @@ from Cargo.lock. No throughput or production-readiness benchmark claim is made.
 
 ## Automated checks
 
-`scripts/check` runs 34 tests: 16 unit and property tests, 12 acceptance tests,
-four structural guard tests, and two installer tests. Property tests generate
-arbitrary URI and ciphertext inputs as well as credential round trips.
+`scripts/check` runs 101 tests: 63 unit and property tests, 30 acceptance tests,
+five structural guard tests, and three installer tests. Property tests generate
+arbitrary URI and ciphertext inputs, credential round trips, and arbitrary
+schemas and argument vectors for `run`.
 
 The acceptance suite uses real local rmcp HTTP servers, child stdio processes,
 the CLI, the daemon, and filesystem persistence. Its local OAuth provider models
@@ -20,10 +21,20 @@ Covered behaviours:
   errors, prompts, namespaced resource reads, resource links, resource
   templates, completion, progress, `input_required` pass-through, scoped
   catalogues, and forwarded upstream error codes.
-- Concurrent catalogues past hanging upstreams and over-long names, and
+- Concurrent catalogues past hanging upstreams and over-long names, scoped
+  catalogues that report their upstream's failure, sanitised upstream error
+  messages and relay error kinds, removal of downstream lifecycle `_meta`, and
   reconnection after a stdio upstream exits.
+- `mcp-relay run`: server listing, scoped catalogues, calls from flags, inline
+  bodies and stdin, flags generated from tool and prompt schemas, secret
+  properties refused outside stdin, suggestions for unknown names, prompts,
+  completion for prompts and templates, native and wrapped resource URIs, JSON
+  output parsed back into rmcp types, and the exit-code contract for tool
+  errors, usage errors, timeouts and a stopped relay.
 - Bearer authentication, Origin and Host rejection, body-size enforcement,
   overload rejection, deadlines, cancellation, and upstream failure isolation.
+- Shutdown draining in-flight requests, and service reinstall and uninstall
+  against a stubbed service manager.
 - OAuth registration, PKCE, invalid-state rejection, encrypted token persistence,
   expiry/refresh, and daemon restart with refreshed credentials.
 - Provider error messages and stdio stderr cannot leak credential-shaped text
@@ -34,7 +45,8 @@ Covered behaviours:
   keys, permissions, removal, and durable reopening.
 - Installer checksum verification against a local release directory, rejection
   of mismatched and ambiguous checksums, and preservation of the previous binary.
-- Module/dependency ceilings, guard boundary cases, and missing gate steps.
+- Module/dependency ceilings, comment-free TOML, guard boundary cases, and
+  missing gate steps.
 
 Formatting, Clippy with warnings as errors, default/minimal feature checks,
 Rustdoc, Markdown, workflow and shell syntax, and cargo-deny advisories,
@@ -68,6 +80,7 @@ read-only key mount, authenticated health, restart persistence, and an
 `unless-stopped` restart policy. Docker itself must start on boot. Browser OAuth
 callbacks are a native-mode workflow.
 
-Tasks, subscriptions, legacy server-to-client requests, and list-changed
-notifications are excluded and not advertised. This is not
+Tasks, subscriptions, legacy server-to-client requests, list-changed
+notifications, logging, and upstream instructions are excluded and not
+advertised. This is not
 an independent MCP conformance certification or security audit.

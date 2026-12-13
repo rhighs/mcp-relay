@@ -26,6 +26,7 @@ Install mcp-relay with `curl -fsSL https://raw.githubusercontent.com/rhighs/mcp-
 - OAuth, bearer, and environment secrets, stored in an encrypted vault.
 - A background service that starts at login and restarts after a crash.
 - Loopback only; your clients' credentials are never forwarded upstream.
+- `mcp-relay run` calls any tool from a shell, with flags built from its schema.
 
 ## Quickstart
 
@@ -38,5 +39,15 @@ mcp-relay doctor
 
 Connect Codex with the entry from `mcp-relay client-config`. Other clients use
 `http://127.0.0.1:7811/mcp` with the header from `mcp-relay credential-header`.
+
+Use tools from a shell, or from agents without MCP support:
+
+```sh
+mcp-relay run vercel tools
+mcp-relay run vercel call list_teams --help
+mcp-relay run --json vercel call list_teams
+```
+
+Exit codes and secret handling are in [setup](docs/setup.md#use-tools-from-a-shell).
 
 Apache-2.0 licensed. No telemetry.

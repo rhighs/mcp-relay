@@ -94,35 +94,68 @@ all configured upstreams; this is a single-user gateway, not a tenant boundary.
 
 ## Use tools from a shell
 
-`mcp-relay run` is an MCP client of the running daemon. It reads the local bearer
-from the vault and never takes it from arguments or the environment.
+`mcp-relay run` turns MCP operations into shell commands, for scripts and for
+agents without MCP support. It is an MCP client of the running daemon, not a
+second gateway: it reads the local bearer from the vault and never takes it from
+arguments or the environment. It starts no server; when the daemon is down it
+exits 6.
+
+```text
+mcp-relay run [--json] [--timeout SECS] [SERVER [OP [TARGET] [BODY] [--PROP VALUE]...]]
+```
 
 ```sh
 mcp-relay run
 mcp-relay run github
+mcp-relay run github tools
 mcp-relay run github call search_issues --help
 mcp-relay run github call search_issues --query bug --limit 5
 mcp-relay run github call create_issue '{"title":"x"}' --repo demo
+mcp-relay run github prompt summarize --topic release
 mcp-relay run --json github read 'file:///notes.md'
+mcp-relay run github complete 'repo://{owner}/{name}' owner rh
 ```
 
-Ops are `tools`, `call`, `prompts`, `prompt`, `resources`, `templates`, `read` and
-`complete`; each also accepts its MCP method name, such as `tools/call`. Flags
-override keys of an inline JSON body. Pass secrets, the properties marked
-`writeOnly` or `format: password`, only in a body read from stdin with `-`.
-`--json` and `--timeout` go before the op target.
+With no server, `run` lists the configured servers without a network call. With
+a server and no op, it prints that server's tools, prompts and resources. Ops are
+`tools [TOOL]`, `call TOOL`, `prompts`, `prompt NAME`, `resources`, `templates`,
+`read URI` and `complete PROMPT|TEMPLATE ARGUMENT [PREFIX]`; each also accepts
+its MCP method name, such as `tools/call`. `read` takes the upstream's own URI or
+an `mcp-relay://` URI for the same server. `complete` treats a reference that
+contains `://` as a resource template and anything else as a prompt.
+
+`call TOOL --help` and `prompt NAME --help` build flags from the live schema.
+A body is an inline JSON object, or `-` to read one object from stdin, capped at
+1 MiB; flags override its top-level keys. Required keys are checked after the
+merge, and the upstream validates the rest. `--json` and `--timeout` go before
+the op target. Text output strips the server prefix and prints native URIs;
+`--json` prints one compact line of the MCP result type.
+
+Secrets never go in arguments. A property marked `writeOnly` or
+`format: password` is refused as a flag and in an inline body; pass it only in a
+body read from stdin, for example from a secret manager:
+
+```sh
+pass show demo/token | jq -R '{token: .}' | mcp-relay run demo call login -
+```
+
+Argument values never appear in errors or logs, which name keys only.
 
 | exit | meaning |
 | --- | --- |
 | 0 | success |
 | 1 | internal or local failure, such as config or vault I/O |
-| 2 | usage: unknown server, tool, prompt or flag, bad value, missing argument |
+| 2 | usage: unknown server, tool, prompt or flag, bad value, missing argument, secret in argv |
 | 3 | the tool returned `isError: true`; the result is still printed |
 | 4 | rejected by the relay or upstream; not retryable as is |
 | 5 | transient: busy, timeout, cancelled or unavailable; the call may have run |
 | 6 | relay unreachable or unauthorised |
-| 7 | unsupported: task or input_required results |
+| 7 | unsupported: task or `input_required` results |
 | 130 | interrupted |
+
+The codes are a stable contract. Nothing is retried automatically: after exit 5
+a call with side effects may already have taken effect. `run` declares no
+sampling, elicitation or roots capability, so a tool that needs input exits 7.
 
 ## Encrypted vault
 
@@ -199,13 +232,29 @@ characters and is capped at 512 characters, and their `data` is dropped.
 Relay errors carry `data.relay`: `busy`, `timeout`, `cancelled`, `unavailable`,
 `unsupported` or `unknown_upstream`.
 
-Elicitation, sampling and roots reach clients only as 2026-07-28
+Progress notifications from an upstream reach the downstream under the
+downstream's own progress token. Multi round-trip requests pass through
+statelessly: elicitation, sampling and roots reach clients only as 2026-07-28
 `input_required` results, and only when the request `_meta` declares the
-matching client capability; the relay mirrors those capabilities upstream and
-no others. Tasks, subscriptions, legacy server-to-client requests and
-list-changed notifications are not exposed. Use direct connections for servers
-that require those features. This is a tested protocol subset, not a claim of
-implementing every optional MCP feature.
+matching client capability. The relay mirrors those capabilities upstream and no
+others, and the client's retry with `inputResponses` and `requestState` is
+forwarded unchanged. Forwarded requests drop the downstream's lifecycle and
+identity `_meta`.
+
+Not exposed, and why:
+
+- Tasks: task lifetimes outlast relay deadlines and restarts, and every task ID
+  would need rewriting. A task result is reported as `unsupported`.
+- Subscriptions and list-changed notifications: each listener needs a
+  long-lived, bounded fan-out to every upstream with cleanup on both sides.
+- Legacy 2025-11-25 server-to-client requests: one upstream connection is shared
+  by all clients, so a request could reach the wrong client.
+- Logging: the level is shared global state and log text is untrusted.
+- Upstream instructions: untrusted upstream text would enter agent context.
+- Relay-side pagination: each aggregate catalogue is returned in one page.
+
+Use direct connections for servers that require those features. This is a
+tested protocol subset, not a claim of implementing every optional MCP feature.
 
 Requests require the relay bearer. Origin-bearing requests and unexpected Host
 headers are rejected. Browser SDK access is intentionally unsupported. The
