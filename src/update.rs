@@ -17,7 +17,11 @@ pub(crate) async fn run(version: Option<&str>, mode: Mode) -> Result<()> {
     }
 
     let executable = std::env::current_exe().context("cannot locate installed binary")?;
-    let _guard = crate::storage::lock(&executable.with_extension("update.lock")).await?;
+    let _guard = crate::storage::lock(
+        &executable.with_extension("update.lock"),
+        crate::storage::LOCK_WAIT,
+    )
+    .await?;
     let asset = crate::distribution::platform_asset()?;
 
     println!("Downloading mcp-relay {latest} for {asset}…");

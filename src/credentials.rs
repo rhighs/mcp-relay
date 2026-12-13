@@ -31,12 +31,12 @@ pub(crate) enum AuthCommand {
 
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthCommand) -> Result<()> {
     let vault = Vault::open(home, key_file).await?;
-    let name = match &command {
-        AuthCommand::Login { name, .. }
-        | AuthCommand::Set { name, .. }
-        | AuthCommand::Logout { name } => name,
+    let _guard = match &command {
+        AuthCommand::Login { .. } => None,
+        AuthCommand::Set { name, .. } | AuthCommand::Logout { name } => {
+            Some(vault.lock(name, crate::storage::LOCK_WAIT).await?)
+        }
     };
-    let _guard = vault.lock(name).await?;
     match command {
         AuthCommand::Login {
             name,

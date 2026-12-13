@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -9,6 +10,9 @@ use zeroize::Zeroizing;
 
 const MAGIC: &[u8] = b"MCPV1";
 const NONCE_LENGTH: usize = 24;
+
+#[cfg(target_os = "macos")]
+const KEYCHAIN_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub(crate) struct Vault {
@@ -26,9 +30,9 @@ impl fmt::Debug for Vault {
 }
 
 impl Vault {
-    pub(crate) async fn lock(&self, name: &str) -> Result<std::fs::File> {
+    pub(crate) async fn lock(&self, name: &str, wait: Duration) -> Result<std::fs::File> {
         crate::config::valid_name(name)?;
-        crate::storage::lock(&self.directory.join(format!("{name}.lock"))).await
+        crate::storage::lock(&self.directory.join(format!("{name}.lock")), wait).await
     }
 
     pub(crate) async fn open(home: &Path, key_file: Option<&Path>) -> Result<Self> {
@@ -39,8 +43,12 @@ impl Vault {
                     .context("vault key must contain exactly 32 raw bytes")?
             }
             None => {
+                #[cfg(target_os = "macos")]
+                let _guard =
+                    crate::storage::lock(&home.join("keychain.lock"), KEYCHAIN_LOCK_WAIT).await?;
                 let account = home.to_string_lossy().into_owned();
-                tokio::task::spawn_blocking(move || platform_key(&account)).await??
+                let directory = home.join("vault");
+                tokio::task::spawn_blocking(move || platform_key(&account, &directory)).await??
             }
         };
         Ok(Self {
@@ -119,11 +127,12 @@ pub(crate) async fn keygen(path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_key(account: &str) -> Result<[u8; 32]> {
+fn platform_key(account: &str, directory: &Path) -> Result<[u8; 32]> {
     let entry = keyring::Entry::new("to.superaligned.mcp-relay.vault", account)?;
     match entry.get_secret() {
         Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).context("invalid Keychain vault key"),
         Err(keyring::Error::NoEntry) => {
+            refuse_key_for_existing_entries(account, directory)?;
             let mut key = [0_u8; 32];
             getrandom::fill(&mut key)
                 .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
@@ -134,8 +143,30 @@ fn platform_key(account: &str) -> Result<[u8; 32]> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn refuse_key_for_existing_entries(account: &str, directory: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        if entry?
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == "enc")
+        {
+            bail!(
+                "no Keychain vault key exists for {account}, but {} already holds encrypted credentials; use the exact --home spelling the vault was created with",
+                directory.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(target_os = "macos"))]
-fn platform_key(_account: &str) -> Result<[u8; 32]> {
+fn platform_key(_account: &str, _directory: &Path) -> Result<[u8; 32]> {
     bail!("set --vault-key-file or MCP_RELAY_VAULT_KEY_FILE to a separately mounted 32-byte secret")
 }
 
@@ -221,5 +252,19 @@ mod tests {
         reopened.remove("test").await.unwrap();
         assert!(reopened.read("test", "url").await.unwrap().is_none());
         assert!(keygen(&key_path).await.is_err());
+    }
+
+    #[test]
+    fn new_keychain_key_is_refused_when_the_vault_already_holds_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = directory.path().join("vault");
+        assert!(refuse_key_for_existing_entries("/home", &vault).is_ok());
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("name.lock"), b"").unwrap();
+        std::fs::write(vault.join(".name.enc.1.00.tmp"), b"").unwrap();
+        assert!(refuse_key_for_existing_entries("/home", &vault).is_ok());
+        std::fs::write(vault.join("name.enc"), b"").unwrap();
+        let error = refuse_key_for_existing_entries("/home", &vault).unwrap_err();
+        assert!(error.to_string().contains("--home spelling"));
     }
 }

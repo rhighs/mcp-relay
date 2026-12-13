@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rmcp::transport::auth::{AuthError, CredentialStore, StoredCredentials};
@@ -11,25 +12,31 @@ pub(crate) async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     directory.mode(0o700);
     directory.create(parent).await?;
+    let mut suffix = [0_u8; 8];
+    getrandom::fill(&mut suffix)
+        .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
     let temp = parent.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.tmp",
         path.file_name()
             .context("file name missing")?
             .to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        suffix
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     ));
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options
-        .open(&temp)
-        .await
-        .context("create atomic write; another write may be active")?;
+    let mut file = options.open(&temp).await.context("create atomic write")?;
     let result = async {
         file.write_all(bytes).await?;
         file.sync_all().await?;
         tokio::fs::rename(&temp, path).await?;
+        #[cfg(unix)]
+        tokio::fs::File::open(parent).await?.sync_all().await?;
         anyhow::Ok(())
     }
     .await;
@@ -56,6 +63,10 @@ pub(crate) async fn read_private(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(tokio::fs::read(path).await?)
 }
+
+const LOCK_POLL: Duration = Duration::from_millis(25);
+
+const REFRESH_LOCK_WAIT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub(crate) struct Credentials {
@@ -105,7 +116,11 @@ impl CredentialStore for Credentials {
     async fn acquire_refresh_guard(
         &self,
     ) -> Result<Option<rmcp::transport::auth::CredentialRefreshGuard>, AuthError> {
-        let guard = self.vault.lock(&self.name).await.map_err(auth_error)?;
+        let guard = self
+            .vault
+            .lock(&self.name, REFRESH_LOCK_WAIT)
+            .await
+            .map_err(auth_error)?;
         Ok(Some(rmcp::transport::auth::CredentialRefreshGuard::new(
             guard,
         )))
@@ -116,7 +131,9 @@ fn auth_error(error: impl std::fmt::Display) -> AuthError {
     AuthError::CredentialStoreError(error.to_string())
 }
 
-pub(crate) async fn lock(path: &Path) -> Result<std::fs::File> {
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
     let parent = path.parent().context("lock directory missing")?;
     let mut directory = tokio::fs::DirBuilder::new();
     directory.recursive(true);
@@ -128,13 +145,15 @@ pub(crate) async fn lock(path: &Path) -> Result<std::fs::File> {
     #[cfg(unix)]
     options.mode(0o600);
     let file = options.open(path).await?.into_std().await;
-    for _ in 0..200 {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => {
+                return Err(error.into());
             }
-            Err(error) => return Err(error.into()),
+            Err(_) if tokio::time::Instant::now() >= deadline => break,
+            Err(_) => tokio::time::sleep(LOCK_POLL).await,
         }
     }
     bail!("another credential or configuration operation is active")
@@ -151,11 +170,53 @@ mod tests {
         write_private(&path, b"first").await.unwrap();
         write_private(&path, b"second").await.unwrap();
         assert_eq!(read_private(&path).await.unwrap(), b"second");
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("nested"))
+                .unwrap()
+                .count(),
+            1
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(read_private(&path).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn stale_temp_file_from_a_crashed_writer_does_not_block_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token");
+        let stale = directory
+            .path()
+            .join(format!(".token.{}.tmp", std::process::id()));
+        std::fs::write(&stale, b"partial").unwrap();
+        write_private(&path, b"fresh").await.unwrap();
+        write_private(&path, b"fresher").await.unwrap();
+        assert_eq!(read_private(&path).await.unwrap(), b"fresher");
+    }
+
+    #[tokio::test]
+    async fn lock_waits_for_the_holder_instead_of_failing_early() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("name.lock");
+        let held = lock(&path, LOCK_WAIT).await.unwrap();
+        let waiter = tokio::spawn({
+            let path = path.clone();
+            async move { lock(&path, Duration::from_secs(30)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiter.is_finished());
+        drop(held);
+        assert!(waiter.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn lock_gives_up_after_its_wait() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("name.lock");
+        let _held = lock(&path, LOCK_WAIT).await.unwrap();
+        assert!(lock(&path, Duration::from_millis(100)).await.is_err());
     }
 }

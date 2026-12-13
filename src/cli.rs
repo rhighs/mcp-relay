@@ -120,7 +120,7 @@ pub(crate) async fn run() -> Result<()> {
         &cli.command,
         Command::Init { .. } | Command::Add { .. } | Command::Remove { .. }
     ) {
-        Some(crate::storage::lock(&home.join("config.lock")).await?)
+        Some(crate::storage::lock(&home.join("config.lock"), crate::storage::LOCK_WAIT).await?)
     } else {
         None
     };
