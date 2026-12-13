@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8] = b"MCPV1";
 const NONCE_LENGTH: usize = 24;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const KEYCHAIN_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -43,7 +43,7 @@ impl Vault {
                     .context("vault key must contain exactly 32 raw bytes")?
             }
             None => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 let _guard =
                     crate::storage::lock(&home.join("keychain.lock"), KEYCHAIN_LOCK_WAIT).await?;
                 let account = home.to_string_lossy().into_owned();
@@ -126,11 +126,11 @@ pub(crate) async fn keygen(path: &Path) -> Result<()> {
     crate::storage::write_private(path, key.as_ref()).await
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn platform_key(account: &str, directory: &Path) -> Result<[u8; 32]> {
     let entry = keyring::Entry::new("to.superaligned.mcp-relay.vault", account)?;
     match entry.get_secret() {
-        Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).context("invalid Keychain vault key"),
+        Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).context("invalid stored vault key"),
         Err(keyring::Error::NoEntry) => {
             refuse_key_for_existing_entries(account, directory)?;
             let mut key = [0_u8; 32];
@@ -139,11 +139,13 @@ fn platform_key(account: &str, directory: &Path) -> Result<[u8; 32]> {
             entry.set_secret(&key)?;
             Ok(key)
         }
-        Err(error) => Err(error).context("unlock macOS Keychain to access the vault"),
+        Err(error) => Err(error).context(
+            "unlock the OS credential store (macOS Keychain / Windows Credential Manager) to access the vault",
+        ),
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn refuse_key_for_existing_entries(account: &str, directory: &Path) -> Result<()> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -157,7 +159,7 @@ fn refuse_key_for_existing_entries(account: &str, directory: &Path) -> Result<()
             .is_some_and(|extension| extension == "enc")
         {
             bail!(
-                "no Keychain vault key exists for {account}, but {} already holds encrypted credentials; use the exact --home spelling the vault was created with",
+                "no stored vault key exists for {account}, but {} already holds encrypted credentials; use the exact --home spelling the vault was created with",
                 directory.display()
             );
         }
@@ -165,7 +167,7 @@ fn refuse_key_for_existing_entries(account: &str, directory: &Path) -> Result<()
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn platform_key(_account: &str, _directory: &Path) -> Result<[u8; 32]> {
     bail!("set --vault-key-file or MCP_RELAY_VAULT_KEY_FILE to a separately mounted 32-byte secret")
 }

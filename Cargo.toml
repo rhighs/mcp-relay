@@ -79,5 +79,8 @@ must_use_candidate = "allow"
 module_inception = "allow"
 enum_glob_use = "allow"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", default-features = false, features = ["apple-native"] }
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_System_Console"] }
