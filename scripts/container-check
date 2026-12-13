@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
+docker compose -f compose.yaml config --quiet
 container="mcp-relay-check-$$"
 data_volume="$container-data"
 key_volume="$container-key"

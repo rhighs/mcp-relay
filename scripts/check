@@ -15,9 +15,4 @@ done < <(find . -type d \( -name target -o -name .git \) -prune -o -type f -name
 rumdl check "${markdown[@]}"
 actionlint -shellcheck=""
 bash -n install.sh scripts/check scripts/container-check
-if command -v docker-compose >/dev/null; then
-  docker-compose -f compose.yaml config --quiet
-else
-  docker compose -f compose.yaml config --quiet
-fi
 cargo deny --locked check
