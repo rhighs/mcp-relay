@@ -14,12 +14,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: macos-15, asset: darwin-arm64, target: aarch64-apple-darwin}
-          - {os: macos-15-intel, asset: darwin-x86_64, target: x86_64-apple-darwin}
-          - {os: ubuntu-24.04, asset: linux-x86_64, target: x86_64-unknown-linux-gnu}
-          - {os: ubuntu-24.04-arm, asset: linux-arm64, target: aarch64-unknown-linux-gnu}
+          - {os: macos-15, asset: darwin-arm64, target: aarch64-apple-darwin, exe: ''}
+          - {os: macos-15-intel, asset: darwin-x86_64, target: x86_64-apple-darwin, exe: ''}
+          - {os: ubuntu-24.04, asset: linux-x86_64, target: x86_64-unknown-linux-gnu, exe: ''}
+          - {os: ubuntu-24.04-arm, asset: linux-arm64, target: aarch64-unknown-linux-gnu, exe: ''}
+          - {os: windows-2025, asset: windows-x86_64, target: x86_64-pc-windows-msvc, exe: .exe}
+          - {os: windows-11-arm, asset: windows-arm64, target: aarch64-pc-windows-msvc, exe: .exe}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Verify release version
@@ -29,15 +34,25 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$RELEASE_TAG" = "v$version"
-      - name: Build macOS
-        if: runner.os == 'macOS'
+      - name: Install rustup on Windows ARM64
+        if: matrix.os == 'windows-11-arm'
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe -o rustup-init.exe
+            ./rustup-init.exe -y --default-toolchain none --profile minimal
+            rm rustup-init.exe
+            cygpath -w ~/.cargo/bin >> "$GITHUB_PATH"
+          fi
+      - name: Build native
+        if: runner.os != 'Linux'
         env:
           TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
         run: |
           rustup toolchain install 1.93.1 --profile minimal --target "$TARGET"
           cargo build --release --locked --target "$TARGET"
           mkdir dist
-          cp "target/$TARGET/release/mcp-relay" dist/mcp-relay
+          cp "target/$TARGET/release/mcp-relay$EXE" "dist/mcp-relay$EXE"
       - name: Build Linux with Debian 12 baseline
         if: runner.os == 'Linux'
         run: |
@@ -47,15 +62,16 @@ jobs:
       - name: Smoke and checksum
         env:
           ASSET: ${{ matrix.asset }}
+          EXE: ${{ matrix.exe }}
           RELEASE_TAG: ${{ inputs.version }}
         run: |
-          test "$(dist/mcp-relay --version)" = "mcp-relay ${RELEASE_TAG#v}"
-          mv dist/mcp-relay "dist/mcp-relay-$ASSET"
+          test "$("dist/mcp-relay$EXE" --version)" = "mcp-relay ${RELEASE_TAG#v}"
+          mv "dist/mcp-relay$EXE" "dist/mcp-relay-$ASSET$EXE"
           cd dist
           if command -v sha256sum >/dev/null; then
-            sha256sum "mcp-relay-$ASSET" > "$ASSET.sha256"
+            sha256sum "mcp-relay-$ASSET$EXE" > "$ASSET.sha256"
           else
-            shasum -a 256 "mcp-relay-$ASSET" > "$ASSET.sha256"
+            shasum -a 256 "mcp-relay-$ASSET$EXE" > "$ASSET.sha256"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -78,7 +94,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          for attempt in $(seq 1 120); do
+          for _ in $(seq 1 120); do
             conclusion=$(gh run list --workflow check.yaml --commit "$GITHUB_SHA" --limit 1 --json status,conclusion --jq '.[0] | if .status == "completed" then .conclusion else "pending" end')
             if [ "$conclusion" = success ]; then exit 0; fi
             if [ "$conclusion" != pending ]; then echo "Main gate failed: $conclusion"; exit 1; fi

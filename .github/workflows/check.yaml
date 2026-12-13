@@ -17,8 +17,14 @@ jobs:
           - os: macos-15
             ast-grep-asset: app-aarch64-apple-darwin.zip
             ast-grep-sha256: 7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1
+          - os: windows-2025
+            ast-grep-asset: app-x86_64-pc-windows-msvc.zip
+            ast-grep-sha256: 1f27ff60ee033bdfe5d7ea781a869e410b2d882d6c84a6afea8280fc4bbf0716
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy
@@ -28,6 +34,7 @@ jobs:
         env:
           ASSET: ${{ matrix.ast-grep-asset }}
           SHA256: ${{ matrix.ast-grep-sha256 }}
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           set -euo pipefail
           tmp=$(mktemp -d)
@@ -35,10 +42,14 @@ jobs:
           curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/$ASSET" -o "$tmp/ast-grep.zip"
           printf '%s  %s\n' "$SHA256" "$tmp/ast-grep.zip" | shasum -a 256 -c -
           unzip -q "$tmp/ast-grep.zip" -d "$tmp/bin"
-          chmod +x "$tmp/bin/ast-grep"
+          chmod +x "$tmp/bin/ast-grep$EXE"
           mkdir -p "$HOME/.local/bin"
-          mv "$tmp/bin/ast-grep" "$HOME/.local/bin/ast-grep"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mv "$tmp/bin/ast-grep$EXE" "$HOME/.local/bin/ast-grep$EXE"
+          if command -v cygpath >/dev/null; then
+            cygpath -w "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: stable
@@ -46,6 +57,8 @@ jobs:
       - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: scripts/check
+      - if: runner.os == 'Windows'
+        run: cargo test --locked --test acceptance -- --ignored --exact service::windows_service_install_restart_uninstall
   container:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
