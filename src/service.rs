@@ -2,6 +2,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+#[cfg(target_os = "macos")]
+const BOOTSTRAP_RETRY: std::time::Duration =
+    std::time::Duration::from_secs(crate::server::SHUTDOWN_DRAIN.as_secs() + 5);
+
 pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = crate::config::Config::load(home).await?;
     let vault = crate::vault::Vault::open(home, key_file).await?;
@@ -208,7 +212,7 @@ async fn bootstrap(domain: &str, path: &str) -> Result<()> {
     loop {
         match command("launchctl", &["bootstrap", domain, path]).await {
             Ok(()) => return Ok(()),
-            Err(_) if started.elapsed() < std::time::Duration::from_secs(5) => {
+            Err(_) if started.elapsed() < BOOTSTRAP_RETRY => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             Err(error) => return Err(error),
@@ -250,6 +254,12 @@ mod tests {
             assert!(content.contains("/tmp/a &amp; b"));
             assert!(content.contains("KeepAlive"));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bootstrap_retry_outlasts_the_shutdown_drain() {
+        assert!(BOOTSTRAP_RETRY > crate::server::SHUTDOWN_DRAIN);
     }
 
     #[tokio::test]

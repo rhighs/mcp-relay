@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::gateway::Gateway;
 
+pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
+
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = Config::load(home).await?;
     let vault = crate::vault::Vault::open(home, key_file).await?;
@@ -56,7 +58,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
         result = &mut server => result,
         () = signal() => {
             http_stop.cancel();
-            match tokio::time::timeout(Duration::from_secs(10), &mut server).await {
+            match tokio::time::timeout(SHUTDOWN_DRAIN, &mut server).await {
                 Ok(result) => result,
                 Err(_) => { tracing::warn!("forced HTTP shutdown after grace period"); Ok(()) }
             }

@@ -5,8 +5,8 @@ from Cargo.lock. No throughput or production-readiness benchmark claim is made.
 
 ## Automated checks
 
-`scripts/check` runs 101 tests: 63 unit and property tests, 30 acceptance tests,
-five structural guard tests, and three installer tests. Property tests generate
+`scripts/check` runs 122 tests: 75 unit and property tests, 38 acceptance tests,
+six structural guard tests, and three installer tests. Property tests generate
 arbitrary URI and ciphertext inputs, credential round trips, and arbitrary
 schemas and argument vectors for `run`.
 
@@ -45,8 +45,8 @@ Covered behaviours:
   keys, permissions, removal, and durable reopening.
 - Installer checksum verification against a local release directory, rejection
   of mismatched and ambiguous checksums, and preservation of the previous binary.
-- Module/dependency ceilings, comment-free TOML, guard boundary cases, and
-  missing gate steps.
+- Module/dependency ceilings, comment-free TOML, guard boundary cases, missing
+  gate steps, and the comment ban reaching the extensionless gate scripts.
 
 Formatting, Clippy with warnings as errors, default/minimal feature checks,
 Rustdoc, Markdown, workflow and shell syntax, and cargo-deny advisories,

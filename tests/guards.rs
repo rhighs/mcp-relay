@@ -165,3 +165,43 @@ fn missing_commented_or_ignored_gate_steps_are_rejected() {
     assert!(gate(&valid.replace("ast-grep scan", "# ast-grep scan")).is_err());
     assert!(gate(&format!("{valid}\ntrue || true")).is_err());
 }
+
+fn scan(script: &str, text: &str) -> bool {
+    let dir = tempfile::tempdir().expect("scratch directory is created");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(".ast-grep/rules")).expect("rule directory is created");
+    std::fs::create_dir_all(root.join("scripts")).expect("script directory is created");
+    for file in [
+        ".ast-grep/sgconfig.yml",
+        ".ast-grep/rules/no-comments-bash.yml",
+    ] {
+        std::fs::copy(file, root.join(file)).expect("ast-grep config is copied");
+    }
+    std::fs::write(root.join("scripts").join(script), text).expect("script is written");
+    std::process::Command::new("ast-grep")
+        .args([
+            "scan",
+            "-c",
+            ".ast-grep/sgconfig.yml",
+            "--no-ignore",
+            "hidden",
+        ])
+        .current_dir(root)
+        .output()
+        .expect("ast-grep is installed")
+        .status
+        .success()
+}
+
+#[test]
+fn comment_ban_scans_extensionless_gate_scripts() {
+    for script in ["check", "container-check"] {
+        let path = format!("scripts/{script}");
+        let text = std::fs::read_to_string(&path).expect("gate script is readable");
+        assert!(scan(script, &text), "{path} should pass the comment ban");
+        assert!(
+            !scan(script, &format!("{text}# note\n")),
+            "{path} comments must fail the comment ban"
+        );
+    }
+}
