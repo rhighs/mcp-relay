@@ -146,15 +146,34 @@ administration access can access the mounted key and runtime credentials.
 ## Supported protocol surface
 
 HTTP and stdio upstreams; tools/list and tools/call; prompts/list and prompts/get;
-static resources/list and resources/read. Upstream pagination is collected with
-item and page bounds. An unavailable upstream is omitted from catalogues, with
-diagnostics in the log; direct calls surface an error. Calls are never
-automatically retried by the relay.
+resources/list, resources/templates/list and resources/read; completion/complete
+for prompt arguments and resource templates; progress notifications for calls in
+flight. Catalogues query upstreams concurrently, each bounded by 15 seconds or
+the operation timeout, whichever is shorter. Upstream pagination is collected
+with item and page bounds. An unavailable upstream, or an item whose relay name
+exceeds 128 characters, is omitted from catalogues, with diagnostics in the log;
+direct calls surface an error. Set the `_meta` key `dev.mcp-relay/upstream` on a
+list request to list one upstream; that request fails rather than returning an
+empty list when the upstream is unavailable. Calls are never automatically
+retried by the relay.
 
-Sampling, elicitation, tasks, subscriptions, completion, resource templates, and
-notification fan-out are not exposed. Their capabilities are not advertised.
-Use direct connections for servers that require those features. This is a
-tested protocol subset, not a claim of implementing every optional MCP feature.
+Resources are addressed as `mcp-relay://<upstream>/?uri=<uri>`, including
+resource links in tool results and prompt messages. Resource templates are
+addressed as `mcp-relay://<upstream>/raw/<template>`; everything after `raw/`
+reaches the upstream verbatim, so expanded templates route correctly.
+
+Upstream JSON-RPC errors keep their code. Their message loses control
+characters and is capped at 512 characters, and their `data` is dropped.
+Relay errors carry `data.relay`: `busy`, `timeout`, `cancelled`, `unavailable`,
+`unsupported` or `unknown_upstream`.
+
+Elicitation, sampling and roots reach clients only as 2026-07-28
+`input_required` results, and only when the request `_meta` declares the
+matching client capability; the relay mirrors those capabilities upstream and
+no others. Tasks, subscriptions, legacy server-to-client requests and
+list-changed notifications are not exposed. Use direct connections for servers
+that require those features. This is a tested protocol subset, not a claim of
+implementing every optional MCP feature.
 
 Requests require the relay bearer. Origin-bearing requests and unexpected Host
 headers are rejected. Browser SDK access is intentionally unsupported. The

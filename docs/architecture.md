@@ -8,15 +8,21 @@ explicit service restart.
 `server` mounts rmcp's Streamable HTTP service in Axum. Middleware validates Host,
 rejects browser origins, and compares bearer credentials in constant time.
 `gateway` applies request cancellation, deadlines, and immediate overload
-rejection before selecting an upstream. `catalogue` bounds pagination and detects
+rejection before selecting an upstream, and fans catalogue requests out to
+upstreams concurrently. `catalogue` bounds pagination and detects
 cursor cycles. `upstream` owns each SDK running service and child process.
 SDK response caching is disabled on shared upstream connections so cached
 catalogues cannot conceal upstream failures or authorization changes. Provider
-error strings are treated as untrusted data and omitted from daemon logs.
+error strings are treated as untrusted data: they are never logged, and only
+the requesting client receives the upstream's error code with a sanitised,
+capped message.
 
 Upstream connections are shared by one local identity. This is why callbacks,
 sampling, roots, subscriptions, and task state are not multiplexed. Those
 features need a deliberate client/session ownership design before being exposed.
+Multi round-trip input requests are stateless, so they pass through as
+`input_required` results. Forwarded requests drop the downstream's lifecycle
+and identity `_meta`; upstreams see the relay's own client identity.
 
 `credentials` handles masked or explicitly requested stdin input. `login` stages
 OAuth credentials in memory and commits them to the vault only after successful

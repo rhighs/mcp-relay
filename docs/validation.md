@@ -17,12 +17,17 @@ Covered behaviours:
 
 - MCP 2026-07-28 discovery and 2025-11-25 initialization.
 - HTTP/stdio aggregation, colliding names, multi-page upstream catalogues, tool
-  errors, prompts, and namespaced static resource reads.
+  errors, prompts, namespaced resource reads, resource links, resource
+  templates, completion, progress, `input_required` pass-through, scoped
+  catalogues, and forwarded upstream error codes.
+- Concurrent catalogues past hanging upstreams and over-long names, and
+  reconnection after a stdio upstream exits.
 - Bearer authentication, Origin and Host rejection, body-size enforcement,
   overload rejection, deadlines, cancellation, and upstream failure isolation.
 - OAuth registration, PKCE, invalid-state rejection, encrypted token persistence,
   expiry/refresh, and daemon restart with refreshed credentials.
-- Provider error messages cannot leak credential-shaped text into daemon logs.
+- Provider error messages and stdio stderr cannot leak credential-shaped text
+  into daemon logs.
 - Secret stdin handling, encrypted stdio environment injection, absence of
   unrelated ambient credentials, idempotent setup, and reserved names.
 - Vault confidentiality, changed-binding rejection, tamper detection, incorrect
@@ -63,6 +68,6 @@ read-only key mount, authenticated health, restart persistence, and an
 `unless-stopped` restart policy. Docker itself must start on boot. Browser OAuth
 callbacks are a native-mode workflow.
 
-Optional MCP sampling, elicitation, tasks, subscriptions, completion, resource
-templates, and notification fan-out are excluded and not advertised. This is not
+Tasks, subscriptions, legacy server-to-client requests, and list-changed
+notifications are excluded and not advertised. This is not
 an independent MCP conformance certification or security audit.
