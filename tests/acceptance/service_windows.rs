@@ -35,7 +35,7 @@ fn healthy(relay: &Relay, local: &Path) {
 }
 
 #[tokio::test]
-#[ignore = "registers a real scheduled task; run in Windows CI only"]
+#[ignore = "registers a real scheduled task; run manually on Windows only"]
 async fn windows_service_install_restart_uninstall() {
     let relay = Relay::new().await;
     let local = tempfile::tempdir().expect("local app data is available");

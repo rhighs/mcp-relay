@@ -7,7 +7,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rhighs/mcp-relay/actions/workflows/check.yaml"><img alt="Check" src="https://github.com/rhighs/mcp-relay/actions/workflows/check.yaml/badge.svg"></a>
   <a href="https://github.com/rhighs/mcp-relay/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/rhighs/mcp-relay"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Rust 1.93+" src="https://img.shields.io/badge/rust-1.93%2B-orange">
@@ -236,10 +235,8 @@ scripts/check
 ```
 
 The check runs the comment ban, formatting, Clippy, the unit, property, and acceptance tests,
-Markdown and workflow linting, and `cargo deny`. CI runs it on Linux, macOS, and Windows, plus a
-container smoke test. It needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),
-[rumdl](https://github.com/rvben/rumdl), [ast-grep](https://ast-grep.github.io), and
-[actionlint](https://github.com/rhysd/actionlint).
+Markdown linting, and `cargo deny`. It needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny),
+[rumdl](https://github.com/rvben/rumdl), and [ast-grep](https://ast-grep.github.io).
 
 ---
 

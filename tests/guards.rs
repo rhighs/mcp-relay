@@ -135,7 +135,6 @@ fn repository_invariants_are_present_and_valid() {
     assert!(gate(include_str!("../scripts/check")).is_ok());
     assert!(Path::new("Cargo.lock").is_file());
     assert!(Path::new("rust-toolchain.toml").is_file());
-    assert!(Path::new(".github/workflows/check.yaml").is_file());
 }
 
 #[test]

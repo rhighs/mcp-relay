@@ -1,6 +1,6 @@
 # Agent instructions
 
-Run `scripts/check` before finishing; it is the same gate CI runs. Code carries no
+Run `scripts/check` before finishing. Code carries no
 comments; put explanations in names, types, tests, or the commit message. Use
 single-line conventional commit messages.
 
