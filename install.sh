@@ -1,59 +1,110 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
-repository=rhighs/mcp-relay
-install_dir=${MCP_RELAY_INSTALL_DIR:-${HOME:?HOME must be set}/.local/bin}
-version=${MCP_RELAY_VERSION:-latest}
+REPO_URL="https://github.com/rhighs/mcp-relay"
+VERSION="${MCP_RELAY_VERSION:-latest}"
+INSTALL_DIR="${MCP_RELAY_INSTALL_DIR:-${HOME}/.local/bin}"
+RELEASE_BASE_URL="${MCP_RELAY_RELEASE_BASE_URL:-}"
+NO_PROMPT="${MCP_RELAY_NO_PROMPT:-}"
 
-case "$(uname -s)" in
-  Darwin) platform=darwin ;;
-  Linux) platform=linux ;;
-  *) printf 'mcp-relay supports macOS and Linux.\n' >&2; exit 1 ;;
-esac
-case "$(uname -m)" in
-  arm64|aarch64) architecture=arm64 ;;
-  x86_64|amd64) architecture=x86_64 ;;
-  *) printf 'mcp-relay supports ARM64 and x86_64.\n' >&2; exit 1 ;;
-esac
-
-asset="mcp-relay-$platform-$architecture"
-command -v gh >/dev/null || { printf 'Private releases require GitHub CLI: install gh and run gh auth login.\n' >&2; exit 1; }
-if [ "$version" = latest ]; then
-  release_path="repos/$repository/releases/latest"
+if [ -n "${RELEASE_BASE_URL}" ]; then
+  BASE_URL="${RELEASE_BASE_URL%/}"
+elif [ "${VERSION}" = "latest" ]; then
+  BASE_URL="${REPO_URL}/releases/latest/download"
 else
-  [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.-]+)?$ ]] || { printf 'Invalid MCP_RELAY_VERSION.\n' >&2; exit 1; }
-  version="v${version#v}"
-  release_path="repos/$repository/releases/tags/$version"
+  BASE_URL="${REPO_URL}/releases/download/v${VERSION#v}"
 fi
 
-work=$(mktemp -d)
-staged=
-trap 'rm -rf "$work"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT
-
-gh api "$release_path" --jq ". as \$release | [\$release.tag_name, ([.assets[] | select(.name == \"checksums.txt\") | .id] | if length == 1 then .[0] else error(\"checksums missing or ambiguous\") end), ([.assets[] | select(.name == \"$asset\") | .id] | if length == 1 then .[0] else error(\"binary missing or ambiguous\") end)] | @tsv" > "$work/release"
-IFS=$'\t' read -r version checksum_id binary_id < "$work/release"
-[[ "$checksum_id" =~ ^[0-9]+$ && "$binary_id" =~ ^[0-9]+$ ]] || { printf 'Invalid release metadata.\n' >&2; exit 1; }
-gh api "repos/$repository/releases/assets/$checksum_id" -H 'Accept: application/octet-stream' > "$work/checksums.txt"
-gh api "repos/$repository/releases/assets/$binary_id" -H 'Accept: application/octet-stream' > "$work/$asset"
-
-expected=$(awk -v asset="$asset" '$2 == asset || $2 == "*" asset { print $1 }' "$work/checksums.txt")
-[[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || { printf 'Release checksum missing or ambiguous.\n' >&2; exit 1; }
-if command -v sha256sum >/dev/null; then
-  actual=$(sha256sum "$work/$asset" | awk '{ print $1 }')
-else
-  actual=$(shasum -a 256 "$work/$asset" | awk '{ print $1 }')
-fi
-[ "$actual" = "$expected" ] || { printf 'Checksum mismatch; existing installation was preserved.\n' >&2; exit 1; }
-
-mkdir -p "$install_dir"
-staged=$(mktemp "$install_dir/.mcp-relay-install.XXXXXX")
-cp "$work/$asset" "$staged"
-chmod 755 "$staged"
-mv -f "$staged" "$install_dir/mcp-relay"
-staged=
-printf 'Installed mcp-relay %s in %s\n' "$version" "$install_dir"
-case ":$PATH:" in
-  *":$install_dir:"*) ;;
-  *) printf 'Add this directory to PATH: %s\n' "$install_dir" ;;
+os_name="$(uname -s)"
+arch_name="$(uname -m)"
+case "${os_name}/${arch_name}" in
+  Darwin/arm64)
+    target="darwin-arm64"
+    ;;
+  Darwin/x86_64)
+    if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
+      target="darwin-arm64"
+    else
+      target="darwin-x86_64"
+    fi
+    ;;
+  Linux/x86_64|Linux/amd64)
+    target="linux-x86_64"
+    ;;
+  Linux/aarch64|Linux/arm64)
+    target="linux-arm64"
+    ;;
+  *)
+    echo "mcp-relay's installer supports darwin-arm64, darwin-x86_64, linux-x86_64 and linux-arm64. Detected: ${os_name} ${arch_name}." >&2
+    echo "Build from a checkout instead: cargo install --git ${REPO_URL} --locked" >&2
+    exit 1
+    ;;
 esac
-printf 'Next: mcp-relay init\nUpdate: mcp-relay update\n'
+
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256_of() { sha256sum "$1" | cut -d ' ' -f 1; }
+elif command -v shasum >/dev/null 2>&1; then
+  sha256_of() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+else
+  echo "sha256sum or shasum is required to verify the download." >&2
+  exit 1
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  echo "curl was not found on PATH." >&2
+  exit 1
+fi
+
+asset="mcp-relay-${target}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"' EXIT
+
+curl -fsSL "${BASE_URL}/${asset}" -o "${tmp}/${asset}"
+curl -fsSL "${BASE_URL}/checksums.txt" -o "${tmp}/checksums.txt"
+
+expected="$(awk -v f="${asset}" '$2 == f || $2 == "*" f { n++; h = $1 } END { if (n == 1) print h }' "${tmp}/checksums.txt")"
+if [ -z "${expected}" ]; then
+  echo "checksums.txt has no single entry for ${asset}; refusing to install." >&2
+  exit 1
+fi
+
+actual="$(sha256_of "${tmp}/${asset}")"
+if [ "${actual}" != "${expected}" ]; then
+  echo "checksum mismatch for ${asset}: expected ${expected}, got ${actual}; refusing to install." >&2
+  exit 1
+fi
+
+mkdir -p "${INSTALL_DIR}"
+stage="${INSTALL_DIR}/.mcp-relay.tmp.$$"
+if ! { cp "${tmp}/${asset}" "${stage}" && chmod 0755 "${stage}" && mv -f "${stage}" "${INSTALL_DIR}/mcp-relay"; }; then
+  rm -f "${stage}"
+  echo "could not write ${INSTALL_DIR}/mcp-relay; the previous binary was kept." >&2
+  exit 1
+fi
+
+echo "installed ${INSTALL_DIR}/mcp-relay"
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*)
+    ;;
+  *)
+    echo "add ${INSTALL_DIR} to PATH to run mcp-relay from a shell." >&2
+    ;;
+esac
+
+case "${NO_PROMPT}" in
+  1|[Tt][Rr][Uu][Ee])
+    echo "skipping setup (MCP_RELAY_NO_PROMPT=${NO_PROMPT}); run: mcp-relay init && mcp-relay service install"
+    exit 0
+    ;;
+esac
+
+if [ "${os_name}" != "Darwin" ] && [ -z "${MCP_RELAY_VAULT_KEY_FILE:-}" ]; then
+  echo "Linux keeps the vault key in a separate file. Finish setup with:"
+  echo "  mcp-relay keygen --out ~/.config/mcp-relay.key"
+  echo "  export MCP_RELAY_VAULT_KEY_FILE=~/.config/mcp-relay.key"
+  echo "  mcp-relay init && mcp-relay service install"
+  exit 0
+fi
+
+"${INSTALL_DIR}/mcp-relay" init
+exec "${INSTALL_DIR}/mcp-relay" service install

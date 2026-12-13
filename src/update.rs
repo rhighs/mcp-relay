@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 
 pub(crate) async fn run(version: Option<&str>, mode: Mode) -> Result<()> {
-    let github = crate::distribution::Github::new().await?;
+    let github = crate::distribution::Github::new()?;
     let release = github.release(version).await?;
     let latest = crate::distribution::parse_version(&release.tag_name)?;
     let current = crate::distribution::parse_version(env!("CARGO_PKG_VERSION"))?;

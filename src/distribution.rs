@@ -6,7 +6,6 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use zeroize::Zeroizing;
 
 const API: &str = "https://api.github.com/repos/rhighs/mcp-relay";
 
@@ -27,7 +26,6 @@ struct Asset {
 
 pub(crate) struct Github {
     client: reqwest::Client,
-    token: Option<Zeroizing<String>>,
     base: String,
 }
 
@@ -41,8 +39,7 @@ impl fmt::Debug for Github {
 }
 
 impl Github {
-    pub(crate) async fn new() -> Result<Self> {
-        let token = github_token().await?;
+    pub(crate) fn new() -> Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent(concat!("mcp-relay/", env!("CARGO_PKG_VERSION")))
             .https_only(true)
@@ -53,7 +50,6 @@ impl Github {
 
         Ok(Self {
             client,
-            token,
             base: API.into(),
         })
     }
@@ -108,26 +104,17 @@ impl Github {
     }
 
     async fn request(&self, path: &str, accept: &str) -> Result<reqwest::Response> {
-        let mut request = self
+        let response = self
             .client
             .get(format!("{}/{path}", self.base))
-            .header("accept", accept);
-
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token.as_str());
-        }
-
-        let response = request
+            .header("accept", accept)
             .send()
             .await
             .map_err(reqwest::Error::without_url)
             .context("GitHub release request failed")?;
 
         if !response.status().is_success() {
-            bail!(
-                "GitHub returned {}; for private releases, run gh auth login or set GH_TOKEN",
-                response.status()
-            );
+            bail!("GitHub returned {}", response.status());
         }
 
         Ok(response)
@@ -262,29 +249,6 @@ async fn install_response(
         let _ = tokio::fs::remove_file(&staged).await;
     }
     result
-}
-
-async fn github_token() -> Result<Option<Zeroizing<String>>> {
-    for variable in ["GH_TOKEN", "GITHUB_TOKEN"] {
-        if let Ok(token) = std::env::var(variable)
-            && !token.trim().is_empty()
-        {
-            return Ok(Some(Zeroizing::new(token)));
-        }
-    }
-    let output = tokio::process::Command::new("gh")
-        .args(["auth", "token"])
-        .output()
-        .await;
-    let Ok(output) = output else {
-        return Ok(None);
-    };
-    let bytes = Zeroizing::new(output.stdout);
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let token = Zeroizing::new(std::str::from_utf8(&bytes)?.trim().to_owned());
-    Ok((!token.is_empty()).then_some(token))
 }
 
 #[cfg(test)]
