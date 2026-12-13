@@ -9,6 +9,7 @@ permissions:
 jobs:
   rust:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
@@ -40,8 +41,16 @@ jobs:
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/$ASSET" -o "$tmp/ast-grep.zip"
-          printf '%s  %s\n' "$SHA256" "$tmp/ast-grep.zip" | shasum -a 256 -c -
-          unzip -q "$tmp/ast-grep.zip" -d "$tmp/bin"
+          if command -v sha256sum >/dev/null; then
+            printf '%s  %s\n' "$SHA256" "$tmp/ast-grep.zip" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$SHA256" "$tmp/ast-grep.zip" | shasum -a 256 -c -
+          fi
+          if command -v unzip >/dev/null; then
+            unzip -q "$tmp/ast-grep.zip" -d "$tmp/bin"
+          else
+            7z x -bd -o"$tmp/bin" "$tmp/ast-grep.zip"
+          fi
           chmod +x "$tmp/bin/ast-grep$EXE"
           mkdir -p "$HOME/.local/bin"
           mv "$tmp/bin/ast-grep$EXE" "$HOME/.local/bin/ast-grep$EXE"
