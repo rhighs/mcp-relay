@@ -7,6 +7,7 @@ mod gateway;
 mod login;
 mod naming;
 mod progress;
+mod run;
 mod server;
 mod service;
 mod storage;
@@ -25,7 +26,7 @@ async fn main() -> std::process::ExitCode {
         )
         .init();
     match cli::run().await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error:#}");
             std::process::ExitCode::FAILURE

@@ -92,6 +92,38 @@ Resources receive reversible `mcp-relay://SERVER/?uri=…` identifiers. Each cli
 retains its own approval policy. Possession of the local bearer grants access to
 all configured upstreams; this is a single-user gateway, not a tenant boundary.
 
+## Use tools from a shell
+
+`mcp-relay run` is an MCP client of the running daemon. It reads the local bearer
+from the vault and never takes it from arguments or the environment.
+
+```sh
+mcp-relay run
+mcp-relay run github
+mcp-relay run github call search_issues --help
+mcp-relay run github call search_issues --query bug --limit 5
+mcp-relay run github call create_issue '{"title":"x"}' --repo demo
+mcp-relay run --json github read 'file:///notes.md'
+```
+
+Ops are `tools`, `call`, `prompts`, `prompt`, `resources`, `templates`, `read` and
+`complete`; each also accepts its MCP method name, such as `tools/call`. Flags
+override keys of an inline JSON body. Pass secrets, the properties marked
+`writeOnly` or `format: password`, only in a body read from stdin with `-`.
+`--json` and `--timeout` go before the op target.
+
+| exit | meaning |
+| --- | --- |
+| 0 | success |
+| 1 | internal or local failure, such as config or vault I/O |
+| 2 | usage: unknown server, tool, prompt or flag, bad value, missing argument |
+| 3 | the tool returned `isError: true`; the result is still printed |
+| 4 | rejected by the relay or upstream; not retryable as is |
+| 5 | transient: busy, timeout, cancelled or unavailable; the call may have run |
+| 6 | relay unreachable or unauthorised |
+| 7 | unsupported: task or input_required results |
+| 130 | interrupted |
+
 ## Encrypted vault
 
 Default state: `~/.config/mcp-relay`, overridable with `--home` or

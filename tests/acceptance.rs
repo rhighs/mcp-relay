@@ -18,6 +18,9 @@ mod gateway;
 #[path = "acceptance/protocol.rs"]
 mod protocol;
 
+#[path = "acceptance/run.rs"]
+mod run;
+
 use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolRequestParams, GetPromptRequestParams, ReadResourceRequestParams};

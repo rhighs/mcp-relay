@@ -83,6 +83,10 @@ enum Command {
     ClientConfig,
     #[command(hide = true)]
     CredentialHeader,
+    #[command(
+        about = "Invoke MCP tools, prompts and resources through the running relay; does not start a server"
+    )]
+    Run(crate::run::RunArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -99,7 +103,7 @@ enum ServiceCommand {
     Uninstall,
 }
 
-pub(crate) async fn run() -> Result<()> {
+pub(crate) async fn run() -> Result<std::process::ExitCode> {
     let cli = Cli::parse();
     let home = cli
         .home
@@ -124,7 +128,8 @@ pub(crate) async fn run() -> Result<()> {
     } else {
         None
     };
-    match cli.command {
+    let outcome = match cli.command {
+        Command::Run(args) => return crate::run::run(&home, key_file, args).await,
         Command::Update { check, version } => {
             crate::update::run(
                 version.as_deref(),
@@ -232,7 +237,8 @@ pub(crate) async fn run() -> Result<()> {
             );
             Ok(())
         }
-    }
+    };
+    outcome.map(|()| std::process::ExitCode::SUCCESS)
 }
 
 async fn init(
@@ -276,7 +282,7 @@ pub(crate) async fn access_token(vault: &Vault) -> Result<Zeroizing<Vec<u8>>> {
         .context("relay access token missing; run init")
 }
 
-fn endpoint(config: &Config) -> String {
+pub(crate) fn endpoint(config: &Config) -> String {
     let address = if config.listen.ip().is_unspecified() {
         format!("127.0.0.1:{}", config.listen.port())
     } else {

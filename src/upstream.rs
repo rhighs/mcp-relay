@@ -154,7 +154,7 @@ pub(crate) fn client_config() -> rmcp::model::ClientConfig {
     .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
 }
 
-fn lifecycle() -> ClientLifecycleMode {
+pub(crate) fn lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
         legacy_version: Some(rmcp::model::ProtocolVersion::V_2025_11_25),
