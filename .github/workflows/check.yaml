@@ -17,6 +17,10 @@ jobs:
       - run: rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy
       - run: cargo install cargo-deny --version 0.19.0 --locked
       - run: cargo install rumdl --version 0.1.42 --locked
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: stable
+          cache: false
       - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: scripts/check
