@@ -265,7 +265,7 @@ limits, not measured throughput claims.
 ## Verify
 
 ```sh
-cargo install cargo-deny --version 0.19.0 --locked
+cargo install cargo-deny --version 0.20.2 --locked
 cargo install rumdl --version 0.1.42 --locked
 cargo install ast-grep --version 0.51.3 --locked
 go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12

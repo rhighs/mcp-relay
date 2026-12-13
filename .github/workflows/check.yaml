@@ -18,10 +18,11 @@ jobs:
             ast-grep-asset: app-aarch64-apple-darwin.zip
             ast-grep-sha256: 7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy
-      - run: cargo install cargo-deny --version 0.19.0 --locked
+      - run: cargo install cargo-deny --version 0.20.2 --locked
       - run: cargo install rumdl --version 0.1.42 --locked
       - name: Install pinned ast-grep
         env:
@@ -47,6 +48,7 @@ jobs:
       - run: scripts/check
   container:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: docker build -t mcp-relay:local .
