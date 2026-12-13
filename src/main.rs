@@ -8,6 +8,8 @@ mod login;
 mod naming;
 mod progress;
 mod run;
+#[cfg(windows)]
+mod schtasks;
 mod server;
 mod service;
 mod storage;
@@ -17,14 +19,6 @@ mod vault;
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "mcp_relay=info".into()),
-        )
-        .init();
     match cli::run().await {
         Ok(code) => code,
         Err(error) => {

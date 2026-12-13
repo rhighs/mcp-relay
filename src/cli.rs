@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::credentials::AuthCommand;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use zeroize::Zeroizing;
 
 use crate::config::{Auth, Config, Upstream};
@@ -43,7 +44,10 @@ enum Command {
         listen: Option<std::net::SocketAddr>,
     },
     #[command(about = "Run the daemon in the foreground, container, or OS service")]
-    Serve,
+    Serve {
+        #[arg(long, hide = true)]
+        background: bool,
+    },
     #[command(about = "Register a server. Restart the service after configuration changes")]
     Add {
         name: String,
@@ -108,15 +112,34 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
         Ok(cli) => cli,
         Err(err) => return Ok(crate::run::argv_failure(err)),
     };
-    let home = cli
-        .home
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/mcp-relay"))
-        })
-        .context("set --home or HOME")?;
+    let home = if cfg!(windows) {
+        cli.home
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("mcp-relay"))
+            })
+            .context("set --home or LOCALAPPDATA")?
+    } else {
+        cli.home
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/mcp-relay"))
+            })
+            .context("set --home or HOME")?
+    };
     if !home.is_absolute() {
         bail!("--home must be an absolute path");
     }
+    let background = matches!(cli.command, Command::Serve { background: true }) && cfg!(windows);
+    init_tracing(if background {
+        detach_console();
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.join("service.log"))
+            .context("open service.log")?;
+        BoxMakeWriter::new(std::sync::Mutex::new(log))
+    } else {
+        BoxMakeWriter::new(std::io::stderr)
+    });
     let key_file = cli
         .vault_key_file
         .map(std::path::absolute)
@@ -135,6 +158,7 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
         Command::Run(args) => return crate::run::run(&home, key_file, args).await,
         Command::Update { check, version } => {
             crate::update::run(
+                &home,
                 version.as_deref(),
                 if check {
                     crate::update::Mode::Check
@@ -145,11 +169,17 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
             .await
         }
         Command::Init { listen } => init(&home, key_file, listen).await,
-        Command::Serve => crate::server::run(&home, key_file).await,
+        Command::Serve { .. } => crate::server::run(&home, key_file)
+            .await
+            .inspect_err(|err| {
+                if background {
+                    tracing::error!("{err:#}");
+                }
+            }),
         Command::Keygen { out } => crate::vault::keygen(&out).await,
         Command::Service { command } => match command {
             ServiceCommand::Install => crate::service::install(&home, key_file).await,
-            ServiceCommand::Restart => crate::service::restart().await,
+            ServiceCommand::Restart => crate::service::restart(&Config::load(&home).await?).await,
             ServiceCommand::Uninstall => crate::service::uninstall().await,
         },
         Command::Add {
@@ -219,9 +249,9 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
         Command::ClientConfig => {
             let config = Config::load(&home).await?;
             let binary = std::env::current_exe()?;
-            let mut command = format!("'{}' --home '{}'", shell_path(&binary), shell_path(&home));
+            let mut command = format!("{} --home {}", quote(&binary), quote(&home));
             if let Some(key) = key_file {
-                command.push_str(&format!(" --vault-key-file '{}'", shell_path(key)));
+                command.push_str(&format!(" --vault-key-file {}", quote(key)));
             }
             command.push_str(" credential-header");
             println!(
@@ -294,8 +324,33 @@ pub(crate) fn endpoint(config: &Config) -> String {
     format!("http://{address}/mcp")
 }
 
-fn shell_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "'\\''")
+#[cfg(not(windows))]
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+#[cfg(windows)]
+fn quote(path: &Path) -> String {
+    crate::schtasks::quote(&path.to_string_lossy())
+}
+
+#[cfg(windows)]
+fn detach_console() {
+    crate::schtasks::detach_console();
+}
+
+#[cfg(not(windows))]
+fn detach_console() {}
+
+fn init_tracing(writer: BoxMakeWriter) {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(writer)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "mcp_relay=info".into()),
+        )
+        .init();
 }
 
 pub(crate) async fn health(config: &Config, vault: &Vault) -> Result<()> {

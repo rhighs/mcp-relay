@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 
-pub(crate) async fn run(version: Option<&str>, mode: Mode) -> Result<()> {
+pub(crate) async fn run(home: &std::path::Path, version: Option<&str>, mode: Mode) -> Result<()> {
     let github = crate::distribution::Github::new()?;
     let release = github.release(version).await?;
     let latest = crate::distribution::parse_version(&release.tag_name)?;
@@ -37,7 +37,8 @@ pub(crate) async fn run(version: Option<&str>, mode: Mode) -> Result<()> {
     crate::service::copy_binary(&executable, &service)
         .await
         .context("binary updated; background service binary replacement failed")?;
-    crate::service::restart()
+    let config = crate::config::Config::load(home).await?;
+    crate::service::restart(&config)
         .await
         .context("binary updated; background service restart failed")?;
     println!("Restarted the background service at {}.", service.display());
