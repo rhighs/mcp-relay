@@ -64,7 +64,7 @@ impl Gateway {
         let connections = config
             .upstreams
             .iter()
-            .map(|(name, upstream)| (name.clone(), Arc::new(Connection::new(upstream.clone()))))
+            .map(|(name, upstream)| (name.clone(), Connection::new(upstream.clone())))
             .collect();
         let timeout = Duration::from_secs(config.timeout_seconds);
         Self {
@@ -124,14 +124,14 @@ impl Gateway {
         .await
     }
 
-    fn upstream(&self, name: &str) -> Result<(&str, &Arc<Connection>), ErrorData> {
+    fn upstream(&self, name: &str) -> Result<(&str, &Connection), ErrorData> {
         self.connections
             .get_key_value(name)
             .map(|(name, connection)| (name.as_str(), connection))
             .ok_or_else(|| Relay::UnknownUpstream.error("unknown upstream"))
     }
 
-    fn route(&self, name: &str) -> Result<(&str, &Arc<Connection>, String), ErrorData> {
+    fn route(&self, name: &str) -> Result<(&str, &Connection, String), ErrorData> {
         let (upstream, item) = split_name(name)?;
         let (name, connection) = self.upstream(upstream)?;
         Ok((name, connection, item.to_owned()))
@@ -141,7 +141,7 @@ impl Gateway {
         &self,
         context: &RequestContext<RoleServer>,
         name: &str,
-        connection: &Arc<Connection>,
+        connection: &Connection,
         key: legacy::Key,
         request: ClientRequest,
         map: fn(ServerResult, &RequestMetaObject, Surface, &str) -> Result<T>,
@@ -187,7 +187,7 @@ impl Gateway {
         self.parked.clear();
         let mut closing = tokio::task::JoinSet::new();
         for connection in self.connections.values() {
-            let connection = Arc::clone(connection);
+            let connection = connection.clone();
             closing.spawn(async move { connection.close().await });
         }
         while closing.join_next().await.is_some() {}

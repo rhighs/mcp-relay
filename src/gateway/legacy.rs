@@ -18,8 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::Surface;
 use super::failure::{Relay, URL_ELICITATION_REQUIRED};
 use super::forward::{Abandon, advances, forwarded_meta, send_direct, unsupported};
-use crate::progress::{ActiveGuard, Ask, Subscription, supports_elicitation};
-use crate::upstream::Connection;
+use crate::upstream::{ActiveGuard, Ask, Connection, Subscription, supports_elicitation};
 
 const STATE_PREFIX: &str = "mcp-relay:";
 

@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -72,7 +71,7 @@ impl Item for ResourceTemplate {
 
 #[derive(Debug)]
 pub(crate) struct Targets {
-    connections: Vec<(String, Arc<Connection>)>,
+    connections: Vec<(String, Connection)>,
     scoped: bool,
 }
 
@@ -84,7 +83,7 @@ pub(crate) fn targets(
         return Ok(Targets {
             connections: connections
                 .iter()
-                .map(|(name, connection)| (name.clone(), Arc::clone(connection)))
+                .map(|(name, connection)| (name.clone(), connection.clone()))
                 .collect(),
             scoped: false,
         });
@@ -94,7 +93,7 @@ pub(crate) fn targets(
         .and_then(|name| connections.get_key_value(name))
         .ok_or_else(|| Relay::UnknownUpstream.error("unknown upstream"))?;
     Ok(Targets {
-        connections: vec![(name.clone(), Arc::clone(connection))],
+        connections: vec![(name.clone(), connection.clone())],
         scoped: true,
     })
 }
@@ -179,7 +178,7 @@ mod tests {
                     command: "fixture".into(),
                     args: Vec::new(),
                 };
-                (name.to_owned(), Arc::new(Connection::new(upstream)))
+                (name.to_owned(), Connection::new(upstream))
             })
             .collect()
     }

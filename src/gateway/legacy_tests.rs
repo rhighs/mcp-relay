@@ -1,71 +1,11 @@
 use super::*;
-use crate::progress::Inbox;
-use rmcp::model::{
-    ElicitationCapability, ErrorCode, FormElicitationCapability, UrlElicitationCapability,
-};
-
-fn form_params() -> ElicitRequestParams {
-    serde_json::from_value(serde_json::json!({
-        "mode": "form",
-        "message": "Confirm?",
-        "requestedSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
-    }))
-    .unwrap()
-}
-
-fn url_params() -> ElicitRequestParams {
-    ElicitRequestParams::UrlElicitationParams {
-        meta: None,
-        message: "Open URL".into(),
-        url: "https://example.test/auth".into(),
-        elicitation_id: "id-1".into(),
-    }
-}
+use rmcp::model::ErrorCode;
 
 fn meta_with(capabilities: serde_json::Value) -> RequestMetaObject {
     serde_json::from_value(serde_json::json!({
         "io.modelcontextprotocol/clientCapabilities": capabilities
     }))
     .unwrap()
-}
-
-#[test]
-fn inbox_routes_only_when_a_single_call_is_active() {
-    let inbox = Inbox::default();
-    assert!(inbox.route(form_params()).is_none());
-    let (_plain, none) = inbox.enter(None);
-    assert!(none.is_none());
-    assert!(inbox.route(form_params()).is_none());
-    drop(_plain);
-
-    let (first, asks) = inbox.enter(Some(ElicitationCapability::new()));
-    let mut asks = asks.unwrap();
-    assert!(inbox.route(url_params()).is_none());
-    let receiver = inbox.route(form_params()).unwrap();
-    let ask = asks.try_recv().unwrap();
-    ask.reply
-        .send(ElicitResult::new(ElicitationAction::Accept))
-        .unwrap();
-    assert_eq!(
-        receiver.blocking_recv().unwrap().action,
-        ElicitationAction::Accept
-    );
-
-    let (second, _other) = inbox.enter(Some(
-        ElicitationCapability::new()
-            .with_form(FormElicitationCapability::new())
-            .with_url(UrlElicitationCapability::new()),
-    ));
-    assert!(inbox.route(form_params()).is_none());
-    drop(second);
-
-    let receiver = inbox.route(form_params()).unwrap();
-    let ask = asks.try_recv().unwrap();
-    drop(ask);
-    assert!(receiver.blocking_recv().is_err());
-
-    drop(first);
-    assert!(inbox.route(form_params()).is_none());
 }
 
 fn call_for(key: Key, done: CancellationToken) -> (Call, mpsc::Sender<Step>) {

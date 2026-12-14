@@ -6,7 +6,6 @@ mod distribution;
 mod gateway;
 mod login;
 mod naming;
-mod progress;
 mod run;
 #[cfg(windows)]
 mod schtasks;

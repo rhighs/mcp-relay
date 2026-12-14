@@ -14,8 +14,7 @@ use super::Surface;
 use super::failure::Relay;
 use super::legacy::{Key, Parked, send_legacy};
 use crate::naming::resource_uri;
-use crate::progress::{Progress, Subscription, supports_elicitation};
-use crate::upstream::Connection;
+use crate::upstream::{Connection, Progress, Subscription, supports_elicitation};
 
 const LIFECYCLE_PREFIX: &str = "io.modelcontextprotocol/";
 
