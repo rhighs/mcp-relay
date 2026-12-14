@@ -6,8 +6,14 @@
     $repo = 'https://github.com/rhighs/mcp-relay'
     $version = 'latest'
     if ($env:MCP_RELAY_VERSION) { $version = $env:MCP_RELAY_VERSION }
-    $dir = Join-Path $env:LOCALAPPDATA 'Programs\mcp-relay'
-    if ($env:MCP_RELAY_INSTALL_DIR) { $dir = $env:MCP_RELAY_INSTALL_DIR }
+    if ($env:MCP_RELAY_INSTALL_DIR) {
+        $dir = $env:MCP_RELAY_INSTALL_DIR
+    } else {
+        if (-not $env:LOCALAPPDATA) {
+            throw 'LOCALAPPDATA is not set; set MCP_RELAY_INSTALL_DIR.'
+        }
+        $dir = Join-Path $env:LOCALAPPDATA 'Programs\mcp-relay'
+    }
     if ($env:MCP_RELAY_RELEASE_BASE_URL) {
         $base = $env:MCP_RELAY_RELEASE_BASE_URL.TrimEnd('/')
     } elseif ($version -eq 'latest') {
@@ -49,16 +55,18 @@
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $exe = Join-Path $dir 'mcp-relay.exe'
         $stage = Join-Path $dir ".mcp-relay.tmp.$PID.exe"
-        Copy-Item -LiteralPath $download -Destination $stage -Force
         $old = $null
-        if (Test-Path -LiteralPath $exe) {
-            $old = Join-Path $dir ('mcp-relay.old-' + [guid]::NewGuid() + '.exe')
-            Move-Item -LiteralPath $exe -Destination $old
-        }
+        $moved = $false
         try {
+            Copy-Item -LiteralPath $download -Destination $stage -Force
+            if (Test-Path -LiteralPath $exe) {
+                $old = Join-Path $dir ('mcp-relay.old-' + [guid]::NewGuid() + '.exe')
+                Move-Item -LiteralPath $exe -Destination $old
+                $moved = $true
+            }
             Move-Item -LiteralPath $stage -Destination $exe
         } catch {
-            if ($old) { Move-Item -LiteralPath $old -Destination $exe }
+            if ($moved) { Move-Item -LiteralPath $old -Destination $exe }
             Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
             throw "could not write $exe; the previous binary was kept."
         }
@@ -67,18 +75,37 @@
         }
         Write-Host "installed $exe"
 
-        $normalized = $dir.TrimEnd('\')
-        if (-not $env:MCP_RELAY_NO_MODIFY_PATH) {
-            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-            $present = @($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $normalized }).Count -gt 0
-            if (-not $present) {
-                $updated = $dir
-                if ($userPath) { $updated = $userPath.TrimEnd(';') + ';' + $dir }
-                [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
-                Write-Host "added $dir to your user PATH"
+        $normalized = [Environment]::ExpandEnvironmentVariables($dir).TrimEnd('\')
+        if ($env:MCP_RELAY_NO_MODIFY_PATH -ne '1' -and $env:MCP_RELAY_NO_MODIFY_PATH -ne 'true') {
+            $notify = $false
+            $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+            if (-not $envKey) {
+                $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+            }
+            try {
+                $rawPath = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                $present = @($rawPath -split ';' | Where-Object {
+                    $_ -and ([Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $normalized)
+                }).Count -gt 0
+                if (-not $present) {
+                    $updated = $dir
+                    if ($rawPath) { $updated = $rawPath.TrimEnd(';') + ';' + $dir }
+                    $envKey.SetValue('Path', $updated, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                    Write-Host "added $dir to your user PATH"
+                    $notify = $true
+                }
+            } finally {
+                $envKey.Close()
+            }
+            if ($notify) {
+                if (-not ('McpRelay.NativeEnv' -as [type])) {
+                    Add-Type -Namespace McpRelay -Name NativeEnv -MemberDefinition '[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+                }
+                $broadcastResult = [UIntPtr]::Zero
+                [void][McpRelay.NativeEnv]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$broadcastResult)
             }
         }
-        if (@($env:Path -split ';' | Where-Object { $_.TrimEnd('\') -ieq $normalized }).Count -eq 0) {
+        if (@($env:Path -split ';' | Where-Object { $_ -and ([Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $normalized) }).Count -eq 0) {
             $env:Path = "$dir;$env:Path"
         }
 
