@@ -120,8 +120,7 @@ async fn invoke(
     timeout: Option<Duration>,
 ) -> Result<Exit, Failure> {
     let vault = Vault::open(home, key_file).await.map_err(internal)?;
-    let Some(token) = vault
-        .read("relay-access", "local-access")
+    let Some(token) = crate::relay::read_access_token(&vault)
         .await
         .map_err(internal)?
     else {
@@ -142,7 +141,7 @@ async fn invoke(
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
 
-    let endpoint = crate::cli::endpoint(config);
+    let endpoint = crate::relay::endpoint(config);
     let client = race(
         interrupt.as_mut(),
         deadline,

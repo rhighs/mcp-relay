@@ -7,6 +7,7 @@ mod distribution;
 mod gateway;
 mod login;
 mod naming;
+mod relay;
 mod run;
 mod server;
 mod service;

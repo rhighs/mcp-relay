@@ -23,7 +23,7 @@ pub(crate) const BIND_RETRY: Duration = Duration::from_secs(SHUTDOWN_DRAIN.as_se
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = Config::load(home).await?;
     let vault = crate::vault::Vault::open(home, key_file).await?;
-    let token = String::from_utf8(crate::cli::access_token(&vault).await?.to_vec())?;
+    let token = String::from_utf8(crate::relay::access_token(&vault).await?.to_vec())?;
     let gateway = Gateway::new(&config, vault);
     let mcp_stop = CancellationToken::new();
     let service = StreamableHttpService::new(

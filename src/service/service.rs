@@ -17,7 +17,7 @@ const HEALTH_FAILURE: &str = "service installed but not healthy; inspect service
 pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = crate::config::Config::load(home).await?;
     let vault = crate::vault::Vault::open(home, key_file).await?;
-    crate::cli::access_token(&vault).await?;
+    crate::relay::access_token(&vault).await?;
 
     let binary = service_binary()?;
     copy_binary(&std::env::current_exe()?, &binary).await?;
@@ -37,7 +37,7 @@ pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> 
 
     tokio::time::timeout(HEALTH_WAIT, async {
         loop {
-            if crate::cli::health(&config, &vault).await.is_ok() {
+            if crate::relay::health(&config, &vault).await.is_ok() {
                 break;
             }
             tokio::time::sleep(POLL_INTERVAL).await;

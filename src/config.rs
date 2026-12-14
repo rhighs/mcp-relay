@@ -109,7 +109,7 @@ impl Config {
 
         for (name, upstream) in &self.upstreams {
             valid_name(name)?;
-            if name == "relay-access" {
+            if name == crate::relay::ACCESS_NAME {
                 bail!("relay-access is reserved for the local gateway");
             }
 
