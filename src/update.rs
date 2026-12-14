@@ -22,7 +22,7 @@ pub(crate) async fn run(home: &std::path::Path, version: Option<&str>, mode: Mod
         crate::storage::LOCK_WAIT,
     )
     .await?;
-    let asset = crate::distribution::platform_asset()?;
+    let asset = crate::distribution::platform_asset().await?;
 
     println!("Downloading {asset} ({latest})...");
     github.install(&release, &asset, &executable).await?;
