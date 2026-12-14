@@ -16,12 +16,14 @@ impl FakeSystem {
         let bin = root.path().join("bin");
         std::fs::create_dir_all(root.path().join("home")).expect("fake home is writable");
         std::fs::create_dir(&bin).expect("fake bin is writable");
+
         for tool in ["launchctl", "systemctl", "id"] {
             let path = bin.join(tool);
             std::fs::write(&path, FAKE_SERVICE_MANAGER).expect("fake tool is writable");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("fake tool is executable");
         }
+
         Self { root }
     }
 
@@ -72,8 +74,10 @@ fn position(log: &str, call: &str) -> usize {
 async fn service_install_restarts_a_running_service() {
     let mut relay = Relay::new().await;
     relay.start().await;
+
     let system = FakeSystem::new();
     assert_success(&system.run(&relay, &["service", "install"]));
+
     let log = system.log();
     if cfg!(target_os = "macos") {
         assert!(
@@ -87,6 +91,7 @@ async fn service_install_restarts_a_running_service() {
             "{log}"
         );
     }
+
     let definition = std::fs::read_to_string(system.definition()).unwrap();
     assert!(definition.contains(&*relay.directory.path().join("key").to_string_lossy()));
     assert!(system.home().join(".local/bin/mcp-relay").is_file());
@@ -98,8 +103,10 @@ async fn service_uninstall_removes_the_definition_when_the_job_is_not_loaded() {
     let system = FakeSystem::new();
     std::fs::create_dir_all(system.definition().parent().unwrap()).unwrap();
     std::fs::write(system.definition(), "stale").unwrap();
+
     assert_success(&system.run(&relay, &["service", "uninstall"]));
     assert!(!system.definition().exists());
+
     assert_success(&system.run(&relay, &["service", "uninstall"]));
     if cfg!(target_os = "linux") {
         assert!(system.log().contains("systemctl --user daemon-reload"));
@@ -109,6 +116,7 @@ async fn service_uninstall_removes_the_definition_when_the_job_is_not_loaded() {
 #[tokio::test]
 async fn service_restart_does_not_require_config_in_default_home() {
     let system = FakeSystem::new();
+
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_mcp-relay"))
         .env_clear()
         .env("HOME", system.home())
@@ -118,6 +126,7 @@ async fn service_restart_does_not_require_config_in_default_home() {
         .output()
         .expect("relay binary runs");
     assert_success(&output);
+
     let log = system.log();
     if cfg!(target_os = "macos") {
         assert!(

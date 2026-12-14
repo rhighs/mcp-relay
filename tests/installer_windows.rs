@@ -25,6 +25,7 @@ impl Fixture {
         std::fs::create_dir(root.path().join("release")).expect("release directory is writable");
         std::fs::create_dir(root.path().join("install with spaces"))
             .expect("install directory is writable");
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("release server binds");
@@ -32,6 +33,7 @@ impl Fixture {
             "http://{}",
             listener.local_addr().expect("address is known")
         );
+
         let router = axum::Router::new()
             .route("/{file}", axum::routing::get(serve))
             .with_state(root.path().join("release"));
@@ -40,6 +42,7 @@ impl Fixture {
                 .await
                 .expect("release server runs");
         });
+
         Self { root, base, server }
     }
 
@@ -120,6 +123,7 @@ fn assert_success(output: &Output) {
 async fn installer_preserves_old_binary_for_tampered_or_ambiguous_downloads() {
     let fixture = Fixture::new().await;
     std::fs::write(fixture.exe(), b"original").unwrap();
+
     for manifest in [
         format!("{}  {ASSET}\n", "0".repeat(64)),
         format!("{0}  {ASSET}\n{0}  {ASSET}\n", "a".repeat(64)),
@@ -139,7 +143,9 @@ async fn installer_verifies_and_replaces_an_existing_binary() {
     let fixture = Fixture::new().await;
     std::fs::write(fixture.exe(), b"original").unwrap();
     fixture.release(b"new binary", &manifest(b"new binary"));
+
     assert_success(&fixture.run().await);
+
     assert_eq!(std::fs::read(fixture.exe()).unwrap(), b"new binary");
     assert_eq!(
         std::fs::read_dir(fixture.install()).unwrap().count(),
@@ -152,15 +158,19 @@ async fn installer_verifies_and_replaces_an_existing_binary() {
 async fn installer_replaces_a_running_binary() {
     let fixture = Fixture::new().await;
     std::fs::copy(fixture_exe(), fixture.exe()).unwrap();
+
     let mut running = std::process::Command::new(fixture.exe())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
+
     fixture.release(b"new binary", &manifest(b"new binary"));
     let output = fixture.run().await;
+
     let _ = running.kill();
     let _ = running.wait();
+
     assert_success(&output);
     assert_eq!(std::fs::read(fixture.exe()).unwrap(), b"new binary");
 }
@@ -170,6 +180,7 @@ async fn installer_runs_init_and_service_install_when_prompting() {
     let fixture = Fixture::new().await;
     let binary = std::fs::read(fixture_exe()).unwrap();
     fixture.release(&binary, &manifest(&binary));
+
     let log = fixture.root.path().join("setup.log");
     let output = fixture
         .command()
@@ -178,6 +189,7 @@ async fn installer_runs_init_and_service_install_when_prompting() {
         .output()
         .await
         .unwrap();
+
     assert_success(&output);
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
@@ -189,6 +201,7 @@ async fn installer_runs_init_and_service_install_when_prompting() {
 async fn installer_handles_unset_localappdata() {
     let fixture = Fixture::new().await;
     fixture.release(b"new binary", &manifest(b"new binary"));
+
     let output = fixture
         .command()
         .env_remove("LOCALAPPDATA")
@@ -220,13 +233,16 @@ async fn installer_cleans_up_staged_file_when_backup_move_fails() {
     let fixture = Fixture::new().await;
     std::fs::write(fixture.exe(), b"original").unwrap();
     fixture.release(b"new binary", &manifest(b"new binary"));
+
     let held = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
         .open(fixture.exe())
         .unwrap();
+
     let output = fixture.run().await;
     drop(held);
+
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -245,6 +261,7 @@ async fn installer_cleans_up_staged_file_when_backup_move_fails() {
 async fn installer_preserves_expand_string_user_path_and_parses_no_modify_path() {
     let fixture = Fixture::new().await;
     fixture.release(b"new binary", &manifest(b"new binary"));
+
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.ps1");
     let out_file = fixture.root.path().join("path-check.json");
     let harness = r#"
@@ -275,6 +292,7 @@ try {
     $key.Close()
 }
 "#;
+
     let output = tokio::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -293,9 +311,11 @@ try {
         .await
         .expect("powershell runs");
     assert_success(&output);
+
     let parsed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&out_file).unwrap()).unwrap();
     assert_eq!(parsed["kind"], "ExpandString");
+
     let first = parsed["first"].as_str().unwrap();
     assert!(
         first.contains(r"%USERPROFILE%\mcp-relay-keep-unexpanded"),

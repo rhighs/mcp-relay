@@ -24,6 +24,7 @@ fn success(relay: &Relay, local: &Path, args: &[&str]) {
 
 fn healthy(relay: &Relay, local: &Path) {
     let started = Instant::now();
+
     while !run(relay, local, &["status"]).status.success() {
         assert!(
             started.elapsed() < Duration::from_secs(30),
@@ -41,11 +42,14 @@ async fn windows_service_install_restart_uninstall() {
     let root = tempfile::tempdir().expect("local app data is available");
     let local = root.path().join("with spaces");
     std::fs::create_dir_all(&local).expect("spaced local app data is writable");
+
     let programs = local.join("Programs").join("mcp-relay");
     let definition = programs.join("mcp-relay-task.xml");
+
     success(&relay, &local, &["service", "install"]);
     assert!(definition.is_file());
     assert!(programs.join("mcp-relay.exe").is_file());
+
     let bytes = std::fs::read(&definition).expect("task definition is readable");
     let units: Vec<u16> = bytes[2..]
         .chunks_exact(2)
@@ -55,11 +59,15 @@ async fn windows_service_install_restart_uninstall() {
     assert!(xml.contains("<RegistrationTrigger>"));
     assert!(xml.contains("<Command>&quot;"));
     assert!(xml.contains("<UserId>S-"));
+
     healthy(&relay, &local);
+
     success(&relay, &local, &["service", "restart"]);
     healthy(&relay, &local);
+
     success(&relay, &local, &["service", "uninstall"]);
     assert!(!definition.exists());
+
     let query = Command::new("schtasks")
         .args(["/Query", "/TN", "mcp-relay"])
         .output()
