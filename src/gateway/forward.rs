@@ -10,6 +10,7 @@ use rmcp::model::{
 };
 use rmcp::service::{Peer, PeerRequestOptions, RequestContext, RoleClient, RoleServer};
 
+use super::Surface;
 use super::failure::Relay;
 use super::legacy::{Key, Parked, send_legacy};
 use crate::naming::resource_uri;
@@ -34,7 +35,12 @@ pub(crate) async fn send(
         return send_legacy(peer, connection, parked, key, context, request).await;
     }
     let mut meta = forwarded_meta(&context.meta);
-    meta.set_client_capabilities(mirrored(&context.meta).unwrap_or_default());
+    let capabilities = if Surface::of(context).is_modern() {
+        mirrored(&context.meta).unwrap_or_default()
+    } else {
+        ClientCapabilities::default()
+    };
+    meta.set_client_capabilities(capabilities);
     send_direct(peer, connection.progress(), context, meta, request).await
 }
 
@@ -128,7 +134,7 @@ impl Drop for Abandon {
     }
 }
 
-fn modern(peer: &Peer<RoleClient>) -> bool {
+pub(super) fn modern(peer: &Peer<RoleClient>) -> bool {
     peer.peer_info().is_some_and(|info| {
         info.protocol_version.as_str() >= ProtocolVersion::V_2026_07_28.as_str()
     })
@@ -162,7 +168,11 @@ fn mirrored(meta: &RequestMetaObject) -> Option<ClientCapabilities> {
 fn input_required(
     result: InputRequiredResult,
     meta: &RequestMetaObject,
+    surface: Surface,
 ) -> Result<InputRequiredResult> {
+    if !surface.is_modern() {
+        return Err(unsupported());
+    }
     let Some(capabilities) = mirrored(meta) else {
         return Err(unsupported());
     };
@@ -194,6 +204,7 @@ pub(super) fn unsupported() -> anyhow::Error {
 pub(crate) fn tool(
     result: ServerResult,
     meta: &RequestMetaObject,
+    surface: Surface,
     upstream: &str,
 ) -> Result<CallToolResponse> {
     match result {
@@ -209,7 +220,7 @@ pub(crate) fn tool(
             Vec::new(),
         ))),
         ServerResult::InputRequiredResult(result) => Ok(CallToolResponse::InputRequired(
-            input_required(result, meta)?,
+            input_required(result, meta, surface)?,
         )),
         ServerResult::CreateTaskResult(_) => Err(unsupported()),
         _ => Err(ServiceError::UnexpectedResponse.into()),
@@ -219,6 +230,7 @@ pub(crate) fn tool(
 pub(crate) fn prompt(
     result: ServerResult,
     meta: &RequestMetaObject,
+    surface: Surface,
     upstream: &str,
 ) -> Result<GetPromptResponse> {
     match result {
@@ -230,7 +242,7 @@ pub(crate) fn prompt(
             Ok(GetPromptResponse::Complete(result))
         }
         ServerResult::InputRequiredResult(result) => Ok(GetPromptResponse::InputRequired(
-            input_required(result, meta)?,
+            input_required(result, meta, surface)?,
         )),
         _ => Err(ServiceError::UnexpectedResponse.into()),
     }
@@ -239,6 +251,7 @@ pub(crate) fn prompt(
 pub(crate) fn resource(
     result: ServerResult,
     meta: &RequestMetaObject,
+    surface: Surface,
     upstream: &str,
 ) -> Result<ReadResourceResponse> {
     match result {
@@ -250,7 +263,7 @@ pub(crate) fn resource(
             Ok(ReadResourceResponse::Complete(result))
         }
         ServerResult::InputRequiredResult(result) => Ok(ReadResourceResponse::InputRequired(
-            input_required(result, meta)?,
+            input_required(result, meta, surface)?,
         )),
         _ => Err(ServiceError::UnexpectedResponse.into()),
     }
@@ -344,22 +357,26 @@ mod tests {
         let elicit = downstream_meta(serde_json::json!({"elicitation": {}}));
         let result = ServerResult::InputRequiredResult(input_required_result("elicitation/create"));
         assert!(matches!(
-            tool(result.clone(), &elicit, "git").unwrap(),
+            tool(result.clone(), &elicit, Surface::Modern, "git").unwrap(),
             CallToolResponse::InputRequired(_)
         ));
+        assert_eq!(
+            relay_tag(&tool(result.clone(), &elicit, Surface::Legacy, "git").unwrap_err()),
+            "unsupported"
+        );
         let sampling = downstream_meta(serde_json::json!({"sampling": {}}));
         assert_eq!(
-            relay_tag(&tool(result.clone(), &sampling, "git").unwrap_err()),
+            relay_tag(&tool(result.clone(), &sampling, Surface::Modern, "git").unwrap_err()),
             "unsupported"
         );
         let none = downstream_meta(serde_json::json!({}));
         assert_eq!(
-            relay_tag(&prompt(result, &none, "git").unwrap_err()),
+            relay_tag(&prompt(result, &none, Surface::Modern, "git").unwrap_err()),
             "unsupported"
         );
         let sample =
             ServerResult::InputRequiredResult(input_required_result("sampling/createMessage"));
-        assert!(resource(sample, &sampling, "git").is_ok());
+        assert!(resource(sample, &sampling, Surface::Modern, "git").is_ok());
     }
 
     #[test]
@@ -372,6 +389,7 @@ mod tests {
         let error = tool(
             ServerResult::CreateTaskResult(task),
             &RequestMetaObject::new(),
+            Surface::Modern,
             "git",
         )
         .unwrap_err();
@@ -388,7 +406,7 @@ mod tests {
         .unwrap();
         let result = ServerResult::CallToolResult(CallToolResult::success(content));
         let CallToolResponse::Complete(result) =
-            tool(result, &RequestMetaObject::new(), "git").unwrap()
+            tool(result, &RequestMetaObject::new(), Surface::Modern, "git").unwrap()
         else {
             panic!("expected a complete result");
         };

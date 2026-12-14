@@ -26,6 +26,9 @@ mod protocol;
 #[path = "acceptance/legacy.rs"]
 mod legacy;
 
+#[path = "acceptance/legacy_edges.rs"]
+mod legacy_edges;
+
 #[path = "acceptance/run.rs"]
 mod run;
 

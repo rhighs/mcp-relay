@@ -13,7 +13,9 @@ use rmcp::service::{
 };
 use rmcp::{ErrorData, ServiceError};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
+use super::Surface;
 use super::failure::{Relay, URL_ELICITATION_REQUIRED};
 use super::forward::{Abandon, advances, forwarded_meta, send_direct, unsupported};
 use crate::progress::{ActiveGuard, Ask, Subscription, supports_elicitation};
@@ -37,11 +39,31 @@ enum Step {
 }
 
 #[derive(Debug)]
-struct Entry {
+struct Call {
     key: Key,
-    reply: oneshot::Sender<ElicitResult>,
     steps: mpsc::Receiver<Step>,
+    done: CancellationToken,
     created: Instant,
+}
+
+#[derive(Debug)]
+struct Entry {
+    call: Call,
+    reply: oneshot::Sender<ElicitResult>,
+}
+
+struct Evict {
+    parked: Parked,
+    done: CancellationToken,
+}
+
+impl Drop for Evict {
+    fn drop(&mut self) {
+        self.done.cancel();
+        self.parked
+            .lock()
+            .retain(|_, entry| !entry.call.done.is_cancelled());
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,39 +91,38 @@ impl Parked {
     }
 
     fn sweep(&self, entries: &mut HashMap<String, Entry>) {
-        entries
-            .retain(|_, entry| !entry.reply.is_closed() && entry.created.elapsed() < self.timeout);
+        entries.retain(|_, entry| {
+            !entry.reply.is_closed()
+                && !entry.call.done.is_cancelled()
+                && entry.call.created.elapsed() < self.timeout
+        });
     }
 
     fn insert(
         &self,
-        key: Key,
+        call: Call,
         reply: oneshot::Sender<ElicitResult>,
-        steps: mpsc::Receiver<Step>,
-        created: Instant,
     ) -> Result<String, ErrorData> {
         let mut entries = self.lock();
         self.sweep(&mut entries);
+        if call.done.is_cancelled() {
+            return Err(expired());
+        }
         if entries.len() >= self.capacity {
             return Err(Relay::Busy.error("relay is busy; retry later"));
         }
         let state = random_state()?;
-        entries.insert(
-            state.clone(),
-            Entry {
-                key,
-                reply,
-                steps,
-                created,
-            },
-        );
+        entries.insert(state.clone(), Entry { call, reply });
         Ok(state)
     }
 
     fn claim(&self, state: &str, key: &Key) -> Result<Entry, ErrorData> {
         let mut entries = self.lock();
         self.sweep(&mut entries);
-        if !entries.get(state).is_some_and(|entry| &entry.key == key) {
+        if !entries
+            .get(state)
+            .is_some_and(|entry| &entry.call.key == key)
+        {
             return Err(expired());
         }
         entries.remove(state).ok_or_else(expired)
@@ -113,6 +134,7 @@ impl Parked {
         key: Key,
         responses: Option<InputResponses>,
         meta: &RequestMetaObject,
+        surface: Surface,
     ) -> Result<ServerResult> {
         let entry = self.claim(state, &key).map_err(anyhow::Error::new)?;
         let answer = responses
@@ -124,35 +146,32 @@ impl Parked {
         if entry.reply.send(answer).is_err() {
             return Err(anyhow::Error::new(expired()));
         }
-        self.await_step(entry.key, entry.steps, entry.created, meta)
-            .await
+        self.await_step(entry.call, meta, surface).await
     }
 
     async fn await_step(
         &self,
-        key: Key,
-        mut steps: mpsc::Receiver<Step>,
-        created: Instant,
+        mut call: Call,
         meta: &RequestMetaObject,
+        surface: Surface,
     ) -> Result<ServerResult> {
-        let remaining = self.timeout.saturating_sub(created.elapsed());
-        match tokio::time::timeout(remaining, steps.recv()).await? {
+        let remaining = self.timeout.saturating_sub(call.created.elapsed());
+        match tokio::time::timeout(remaining, call.steps.recv()).await? {
             Some(Step::Done(Ok(result))) => Ok(result),
-            Some(Step::Done(Err(error))) => match url_required(&error, meta) {
+            Some(Step::Done(Err(error))) => match url_required(&error, meta, surface) {
                 Some(required) => Ok(required),
                 None => Err(error),
             },
             Some(Step::Ask(ask)) => {
-                let supported = meta
-                    .client_capabilities()
-                    .and_then(|capabilities| capabilities.elicitation)
-                    .is_some_and(|capability| supports_elicitation(&capability, &ask.params));
+                let supported = surface.is_modern()
+                    && meta
+                        .client_capabilities()
+                        .and_then(|capabilities| capabilities.elicitation)
+                        .is_some_and(|capability| supports_elicitation(&capability, &ask.params));
                 if !supported {
                     return Err(unsupported());
                 }
-                let state = self
-                    .insert(key, ask.reply, steps, created)
-                    .map_err(anyhow::Error::new)?;
+                let state = self.insert(call, ask.reply).map_err(anyhow::Error::new)?;
                 Ok(elicit_result(ask.params, state))
             }
             None => Err(anyhow::anyhow!("upstream call ended")),
@@ -225,7 +244,11 @@ struct UrlElicitation {
 pub(super) fn url_required(
     error: &anyhow::Error,
     meta: &RequestMetaObject,
+    surface: Surface,
 ) -> Option<ServerResult> {
+    if !surface.is_modern() {
+        return None;
+    }
     let ServiceError::McpError(error) = error.downcast_ref::<ServiceError>()? else {
         return None;
     };
@@ -266,6 +289,7 @@ type ProgressForwarder = (Peer<RoleServer>, ProgressToken, Subscription, Option<
 
 struct Drive {
     _guard: ActiveGuard,
+    _evict: Evict,
     abandon: Abandon,
     progress: Option<ProgressForwarder>,
     handle: RequestHandle<RoleClient>,
@@ -339,7 +363,8 @@ pub(super) async fn send_legacy(
     mut request: ClientRequest,
 ) -> Result<ServerResult> {
     strip_mrtr(&mut request);
-    let capability = key.as_ref().and_then(|_| {
+    let surface = Surface::of(context);
+    let capability = key.as_ref().filter(|_| surface.is_modern()).and_then(|_| {
         context
             .meta
             .client_capabilities()
@@ -366,10 +391,15 @@ pub(super) async fn send_legacy(
         )
     });
     let (steps_tx, steps_rx) = mpsc::channel(1);
+    let done = CancellationToken::new();
     let created = Instant::now();
     tokio::spawn(
         Drive {
             _guard: guard,
+            _evict: Evict {
+                parked: parked.clone(),
+                done: done.clone(),
+            },
             abandon,
             progress,
             handle,
@@ -379,9 +409,13 @@ pub(super) async fn send_legacy(
         }
         .run(),
     );
-    parked
-        .await_step(key, steps_rx, created, &context.meta)
-        .await
+    let call = Call {
+        key,
+        steps: steps_rx,
+        done,
+        created,
+    };
+    parked.await_step(call, &context.meta, surface).await
 }
 
 #[cfg(test)]

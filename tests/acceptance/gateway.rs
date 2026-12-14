@@ -1,6 +1,9 @@
 use std::time::{Duration, Instant};
 
-use rmcp::model::{CallToolRequestParams, ErrorCode, PaginatedRequestParams, RequestMetaObject};
+use rmcp::model::{
+    CallToolRequestParams, ErrorCode, PaginatedRequestParams, ReadResourceRequestParams,
+    RequestMetaObject,
+};
 use rmcp::{ErrorData, ServiceError};
 
 use crate::support::{Relay, fixture::INVALID_MESSAGE};
@@ -249,10 +252,19 @@ async fn hop_level_upstream_codes_become_relay_errors_and_normative_data_survive
             })))
             .await,
     );
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     assert_eq!(
         error.data.unwrap(),
         serde_json::json!({"uri": "mcp-relay://stdio/?uri=fixture%3A%2F%2Fgone"})
     );
+    let missing_uri = "mcp-relay://stdio/?uri=fixture%3A%2F%2Fmissing";
+    let error = rpc_error(
+        client
+            .read_resource(ReadResourceRequestParams::new(missing_uri))
+            .await,
+    );
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    assert_eq!(error.data.unwrap(), serde_json::json!({"uri": missing_uri}));
     let error = rpc_error(
         client
             .call_tool(echo(

@@ -154,6 +154,11 @@ async fn legacy_ask(
         ElicitationAction::Cancel => "cancel",
         _ => "unknown",
     };
+    if let Some(path) =
+        argument(request.arguments.as_ref(), "result_file").and_then(serde_json::Value::as_str)
+    {
+        let _ = std::fs::write(path, action);
+    }
     match elicit.content {
         Some(content) => text(format!("{action}:{content}")),
         None => text(action),

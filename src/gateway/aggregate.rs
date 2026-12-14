@@ -8,7 +8,8 @@ use rmcp::ErrorData;
 use rmcp::model::{Prompt, RequestMetaObject, Resource, ResourceTemplate, Tool};
 use rmcp::service::{Peer, RoleClient};
 
-use super::failure::{Relay, classify};
+use super::Surface;
+use super::failure::{Relay, Scope, classify};
 use crate::naming::{MAX_NAME, prefixed, resource_uri, template_uri};
 use crate::upstream::{Connection, Connections};
 use crate::vault::Vault;
@@ -102,6 +103,7 @@ pub(crate) async fn aggregate<T: Item>(
     targets: Targets,
     vault: &Vault,
     timeout: Duration,
+    surface: Surface,
 ) -> Result<Vec<T>, ErrorData> {
     let limit = timeout.min(UPSTREAM_TIMEOUT);
     let mut fetches = tokio::task::JoinSet::new();
@@ -127,7 +129,9 @@ pub(crate) async fn aggregate<T: Item>(
             Ok(items) => {
                 batches.insert(name, items);
             }
-            Err(error) if targets.scoped => return Err(classify(&error, &name)),
+            Err(error) if targets.scoped => {
+                return Err(classify(&error, &name, surface, Scope::General));
+            }
             Err(_) => tracing::warn!(upstream = name, "catalogue unavailable"),
         }
     }
