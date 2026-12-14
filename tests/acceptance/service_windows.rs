@@ -38,16 +38,27 @@ fn healthy(relay: &Relay, local: &Path) {
 #[ignore = "registers a real scheduled task; run in Windows CI only"]
 async fn windows_service_install_restart_uninstall() {
     let relay = Relay::new().await;
-    let local = tempfile::tempdir().expect("local app data is available");
-    let programs = local.path().join("Programs").join("mcp-relay");
+    let root = tempfile::tempdir().expect("local app data is available");
+    let local = root.path().join("with spaces");
+    std::fs::create_dir_all(&local).expect("spaced local app data is writable");
+    let programs = local.join("Programs").join("mcp-relay");
     let definition = programs.join("mcp-relay-task.xml");
-    success(&relay, local.path(), &["service", "install"]);
+    success(&relay, &local, &["service", "install"]);
     assert!(definition.is_file());
     assert!(programs.join("mcp-relay.exe").is_file());
-    healthy(&relay, local.path());
-    success(&relay, local.path(), &["service", "restart"]);
-    healthy(&relay, local.path());
-    success(&relay, local.path(), &["service", "uninstall"]);
+    let bytes = std::fs::read(&definition).expect("task definition is readable");
+    let units: Vec<u16> = bytes[2..]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let xml = String::from_utf16(&units).expect("task definition is UTF-16");
+    assert!(xml.contains("<RegistrationTrigger>"));
+    assert!(xml.contains("<Command>&quot;"));
+    assert!(xml.contains("<UserId>S-"));
+    healthy(&relay, &local);
+    success(&relay, &local, &["service", "restart"]);
+    healthy(&relay, &local);
+    success(&relay, &local, &["service", "uninstall"]);
     assert!(!definition.exists());
     let query = Command::new("schtasks")
         .args(["/Query", "/TN", "mcp-relay"])
