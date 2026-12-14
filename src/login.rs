@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Auth, Config, Upstream};
-use crate::storage::Credentials;
+use crate::storage::OAuthStore;
 
 #[derive(Clone)]
 struct CallbackState {
@@ -44,7 +44,7 @@ pub(crate) async fn login(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let redirect = format!("http://{}/callback", listener.local_addr()?);
     let mut manager = AuthorizationManager::new(url).await?;
-    let destination = Credentials::new(vault.clone(), name, url);
+    let destination = OAuthStore::new(vault.clone(), name, url);
     let staging = InMemoryCredentialStore::new();
     manager.set_credential_store(staging.clone());
     let mut oauth = OAuthState::Unauthorized(manager);

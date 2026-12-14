@@ -6,6 +6,7 @@ use rmcp::model::{PaginatedRequestParams, Prompt, Resource, ResourceTemplate, To
 use rmcp::service::{Peer, RoleClient};
 
 const MAX_ITEMS: usize = 10_000;
+
 const MAX_PAGES: usize = 100;
 
 struct Page<T> {
@@ -21,15 +22,18 @@ where
     let mut items = Vec::new();
     let mut cursor = None;
     let mut seen = BTreeSet::new();
+
     for _ in 0..MAX_PAGES {
         let request = cursor
             .take()
             .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
         let page = fetch(request).await?;
+
         if items.len() + page.items.len() > MAX_ITEMS {
             bail!("upstream catalogue exceeds {MAX_ITEMS} items");
         }
         items.extend(page.items);
+
         let Some(next) = page.cursor else {
             return Ok(items);
         };
@@ -38,6 +42,7 @@ where
         }
         cursor = Some(next);
     }
+
     bail!("upstream catalogue exceeds {MAX_PAGES} pages")
 }
 
@@ -59,6 +64,7 @@ pub(crate) async fn prompts(peer: &Peer<RoleClient>) -> Result<Vec<Prompt>> {
     {
         return Ok(Vec::new());
     }
+
     collect(|request| async move {
         let result = peer.list_prompts(request).await?;
         Ok(Page {
@@ -76,6 +82,7 @@ pub(crate) async fn resources(peer: &Peer<RoleClient>) -> Result<Vec<Resource>> 
     {
         return Ok(Vec::new());
     }
+
     collect(|request| async move {
         let result = peer.list_resources(request).await?;
         Ok(Page {
@@ -93,6 +100,7 @@ pub(crate) async fn templates(peer: &Peer<RoleClient>) -> Result<Vec<ResourceTem
     {
         return Ok(Vec::new());
     }
+
     collect(|request| async move {
         let result = peer.list_resource_templates(request).await?;
         Ok(Page {
@@ -117,6 +125,7 @@ mod tests {
         })
         .await;
         assert!(cycle.is_err(), "pagination cycles must terminate");
+
         let excessive = collect(|_| async {
             Ok(Page {
                 items: vec![0; MAX_ITEMS + 1],
@@ -128,6 +137,7 @@ mod tests {
             excessive.is_err(),
             "catalogues must have a finite memory bound"
         );
+
         let empty = collect(|_| async {
             Ok(Page::<u8> {
                 items: Vec::new(),

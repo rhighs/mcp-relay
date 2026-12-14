@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::config::{Auth, Upstream};
 use crate::progress::{Inbox, Progress, UpstreamClient};
-use crate::storage::Credentials;
+use crate::storage::OAuthStore;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -188,7 +188,7 @@ pub(crate) async fn connect<S: Handler>(
             }
             if *auth == Auth::Oauth {
                 let mut authorization = AuthorizationManager::new(url).await?;
-                authorization.set_credential_store(Credentials::new(vault.clone(), name, url));
+                authorization.set_credential_store(OAuthStore::new(vault.clone(), name, url));
                 if !authorization.initialize_from_store().await? {
                     bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
                 }

@@ -2,7 +2,7 @@ use rmcp::ErrorData;
 
 pub(crate) const MAX_NAME: usize = 128;
 
-const SCHEME: &str = "mcp-relay://";
+pub(crate) const SCHEME: &str = "mcp-relay://";
 
 const RAW: &str = "raw/";
 
@@ -15,8 +15,10 @@ pub(crate) fn split_name(name: &str) -> Result<(&str, &str), ErrorData> {
         .split_once("__")
         .filter(|(_, item)| !item.is_empty())
         .ok_or_else(|| ErrorData::invalid_params("expected upstream__name", None))?;
+
     crate::config::valid_name(upstream)
         .map_err(|_| ErrorData::invalid_params("invalid upstream name", None))?;
+
     Ok((upstream, item))
 }
 
@@ -24,6 +26,7 @@ pub(crate) fn resource_uri(upstream: &str, uri: &str) -> String {
     let query: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("uri", uri)
         .finish();
+
     format!("{SCHEME}{upstream}/?{query}")
 }
 
@@ -35,6 +38,7 @@ pub(crate) fn parse_resource(uri: &str) -> Result<(String, String), ErrorData> {
     if let Some(parsed) = parse_raw(uri) {
         return Ok(parsed);
     }
+
     parse_wrapped(uri)
 }
 
@@ -42,12 +46,14 @@ fn parse_raw(uri: &str) -> Option<(String, String)> {
     let (upstream, rest) = uri.strip_prefix(SCHEME)?.split_once('/')?;
     let original = rest.strip_prefix(RAW)?;
     crate::config::valid_name(upstream).ok()?;
+
     Some((upstream.to_owned(), original.to_owned()))
 }
 
 fn parse_wrapped(uri: &str) -> Result<(String, String), ErrorData> {
     let parsed = url::Url::parse(uri)
         .map_err(|_| ErrorData::invalid_params("invalid relay resource URI", None))?;
+
     if parsed.scheme() != "mcp-relay"
         || parsed.path() != "/"
         || parsed.fragment().is_some()
@@ -60,6 +66,7 @@ fn parse_wrapped(uri: &str) -> Result<(String, String), ErrorData> {
             None,
         ));
     }
+
     let host = parsed
         .host_str()
         .ok_or_else(|| ErrorData::invalid_params("resource upstream missing", None))?;
@@ -67,6 +74,7 @@ fn parse_wrapped(uri: &str) -> Result<(String, String), ErrorData> {
     if pairs.len() != 1 || pairs[0].0 != "uri" {
         return Err(ErrorData::invalid_params("resource URI missing", None));
     }
+
     Ok((host.to_owned(), pairs[0].1.to_string()))
 }
 
@@ -127,6 +135,7 @@ mod tests {
             split_name("git__get__issue").unwrap(),
             ("git", "get__issue")
         );
+
         for name in ["git", "git__", "../git__read"] {
             assert!(split_name(name).is_err());
         }
