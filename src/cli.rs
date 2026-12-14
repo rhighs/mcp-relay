@@ -372,7 +372,7 @@ async fn doctor(config: &Config, vault: &Vault) -> Result<()> {
     let mut failed = false;
     for (name, upstream) in &config.upstreams {
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            crate::upstream::CONNECT_TIMEOUT,
             crate::upstream::connect(upstream, vault, name, crate::upstream::client_config()),
         )
         .await;

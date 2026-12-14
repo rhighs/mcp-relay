@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::model::{ClientConfig, ProtocolVersion};
+use rmcp::service::{ClientInitializeError, Peer, RoleClient, RunningService};
 use rmcp::transport::auth::{AuthClient, AuthorizationManager};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use tokio::sync::Mutex;
 
@@ -13,7 +15,7 @@ use crate::config::{Auth, Upstream};
 use crate::progress::{Progress, UpstreamClient};
 use crate::storage::Credentials;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[cfg(not(windows))]
 const RUNTIME_ENV: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG"];
@@ -109,7 +111,26 @@ impl Connection {
     }
 }
 
-pub(crate) async fn connect<S: rmcp::ClientHandler>(
+pub(crate) trait Handler: rmcp::ClientHandler + Clone {
+    fn for_legacy(self) -> Self;
+}
+
+impl Handler for ClientConfig {
+    fn for_legacy(self) -> Self {
+        self.with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+}
+
+impl Handler for UpstreamClient {
+    fn for_legacy(mut self) -> Self {
+        self.info = self
+            .info
+            .with_protocol_version(ProtocolVersion::V_2025_11_25);
+        self
+    }
+}
+
+pub(crate) async fn connect<S: Handler>(
     config: &Upstream,
     vault: &crate::vault::Vault,
     name: &str,
@@ -117,36 +138,15 @@ pub(crate) async fn connect<S: rmcp::ClientHandler>(
 ) -> Result<RunningService<RoleClient, S>> {
     match config {
         Upstream::Stdio { command, args } => {
-            #[cfg(windows)]
-            let mut process = {
-                let mut process = tokio::process::Command::new(resolve(
-                    command,
-                    std::env::var_os("PATH").as_deref(),
-                    std::env::var_os("PATHEXT").as_deref(),
-                ));
-                process.creation_flags(CREATE_NO_WINDOW);
-                process
-            };
-            #[cfg(not(windows))]
-            let mut process = tokio::process::Command::new(command);
-            process.args(args).kill_on_drop(true).env_clear();
-            for key in RUNTIME_ENV {
-                if let Some(value) = std::env::var_os(key) {
-                    process.env(key, value);
-                }
-            }
+            let mut variables = BTreeMap::new();
             if let Some(bytes) = vault.read(name, &config.binding(name)?).await? {
-                let variables: std::collections::BTreeMap<String, String> =
-                    serde_json::from_slice(&bytes)?;
-                for (key, value) in variables {
+                let stored: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
+                for (key, value) in stored {
                     crate::credentials::valid_env_name(&key)?;
-                    process.env(key, value);
+                    variables.insert(key, value);
                 }
             }
-            let (transport, _) = TokioChildProcess::builder(process)
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
-            Ok(handler.serve_with_lifecycle(transport, lifecycle()).await?)
+            serve(handler, || spawn_stdio(command, args, &variables)).await
         }
         Upstream::Http { url, auth } => {
             let http = reqwest::Client::builder()
@@ -164,24 +164,87 @@ pub(crate) async fn connect<S: rmcp::ClientHandler>(
                 }
                 transport.auth_header = Some(token.to_owned());
             }
-            let mut authorization = AuthorizationManager::new(url).await?;
-            authorization.set_credential_store(Credentials::new(vault.clone(), name, url));
             if *auth == Auth::Oauth {
+                let mut authorization = AuthorizationManager::new(url).await?;
+                authorization.set_credential_store(Credentials::new(vault.clone(), name, url));
                 if !authorization.initialize_from_store().await? {
                     bail!("run auth login for {name}");
                 }
                 let client = AuthClient::new(http, authorization);
-                let transport = StreamableHttpClientTransport::with_client(client, transport);
-                return Ok(handler.serve_with_lifecycle(transport, lifecycle()).await?);
+                return serve(handler, || {
+                    Ok(StreamableHttpClientTransport::with_client(
+                        client.clone(),
+                        transport.clone(),
+                    ))
+                })
+                .await;
             }
-            Ok(handler
-                .serve_with_lifecycle(
-                    StreamableHttpClientTransport::with_client(http, transport),
-                    lifecycle(),
-                )
-                .await?)
+            serve(handler, || {
+                Ok(StreamableHttpClientTransport::with_client(
+                    http.clone(),
+                    transport.clone(),
+                ))
+            })
+            .await
         }
     }
+}
+
+async fn serve<S, T, E, A>(
+    handler: S,
+    mut transport: impl FnMut() -> Result<T>,
+) -> Result<RunningService<RoleClient, S>>
+where
+    S: Handler,
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match handler
+        .clone()
+        .serve_with_lifecycle(transport()?, lifecycle())
+        .await
+    {
+        Ok(running) => Ok(running),
+        Err(ClientInitializeError::NoCompatibleProtocolVersion {
+            server_supported, ..
+        }) if server_supported.iter().any(ProtocolVersion::has_initialize) => Ok(handler
+            .for_legacy()
+            .serve_with_lifecycle(transport()?, ClientLifecycleMode::Initialize)
+            .await?),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn spawn_stdio(
+    command: &str,
+    args: &[String],
+    variables: &BTreeMap<String, String>,
+) -> Result<TokioChildProcess> {
+    #[cfg(windows)]
+    let mut process = {
+        let mut process = tokio::process::Command::new(resolve(
+            command,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        ));
+        process.creation_flags(CREATE_NO_WINDOW);
+        process
+    };
+    #[cfg(not(windows))]
+    let mut process = tokio::process::Command::new(command);
+    process.args(args).kill_on_drop(true).env_clear();
+    for key in RUNTIME_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            process.env(key, value);
+        }
+    }
+    for (key, value) in variables {
+        process.env(key, value);
+    }
+    let (transport, _) = TokioChildProcess::builder(process)
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(transport)
 }
 
 #[cfg(windows)]
@@ -218,12 +281,12 @@ fn resolve(
 
 pub(crate) type Connections = std::collections::BTreeMap<String, Arc<Connection>>;
 
-pub(crate) fn client_config() -> rmcp::model::ClientConfig {
-    rmcp::model::ClientConfig::new(
+pub(crate) fn client_config() -> ClientConfig {
+    ClientConfig::new(
         rmcp::model::ClientCapabilities::default(),
         rmcp::model::Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
     )
-    .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
+    .with_protocol_version(ProtocolVersion::V_2026_07_28)
 }
 
 pub(crate) fn lifecycle() -> ClientLifecycleMode {
