@@ -1,11 +1,18 @@
 use rmcp::model::ErrorCode;
 use rmcp::{ErrorData, ServiceError};
 
+use super::Surface;
 use crate::naming::resource_uri;
 
 const MAX_MESSAGE: usize = 512;
 
-const URL_ELICITATION_REQUIRED: ErrorCode = ErrorCode(-32042);
+pub(super) const URL_ELICITATION_REQUIRED: ErrorCode = ErrorCode(-32042);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    General,
+    ReadResource,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Relay {
@@ -15,6 +22,7 @@ pub(crate) enum Relay {
     Unavailable,
     Unsupported,
     UnknownUpstream,
+    Expired,
 }
 
 impl Relay {
@@ -26,24 +34,30 @@ impl Relay {
             Relay::Unavailable => "unavailable",
             Relay::Unsupported => "unsupported",
             Relay::UnknownUpstream => "unknown_upstream",
+            Relay::Expired => "expired",
         }
     }
 
     pub(crate) fn error(self, message: &'static str) -> ErrorData {
         let data = Some(serde_json::json!({ "relay": self.tag() }));
         match self {
-            Relay::UnknownUpstream => ErrorData::invalid_params(message, data),
+            Relay::UnknownUpstream | Relay::Expired => ErrorData::invalid_params(message, data),
             _ => ErrorData::internal_error(message, data),
         }
     }
 }
 
-pub(crate) fn classify(error: &anyhow::Error, name: &str) -> ErrorData {
+pub(crate) fn classify(
+    error: &anyhow::Error,
+    name: &str,
+    surface: Surface,
+    scope: Scope,
+) -> ErrorData {
     if let Some(relay) = error.downcast_ref::<ErrorData>() {
         return relay.clone();
     }
     if let Some(ServiceError::McpError(upstream)) = error.downcast_ref::<ServiceError>() {
-        return forwarded(upstream, name);
+        return forwarded(upstream, name, surface, scope);
     }
     if error
         .downcast_ref::<tokio::time::error::Elapsed>()
@@ -55,7 +69,7 @@ pub(crate) fn classify(error: &anyhow::Error, name: &str) -> ErrorData {
     Relay::Unavailable.error("upstream unavailable; run mcp-relay doctor")
 }
 
-fn forwarded(upstream: &ErrorData, name: &str) -> ErrorData {
+fn forwarded(upstream: &ErrorData, name: &str, surface: Surface, scope: Scope) -> ErrorData {
     match upstream.code {
         ErrorCode::UNSUPPORTED_PROTOCOL_VERSION => {
             return Relay::Unsupported.error("upstream rejected the relay protocol version");
@@ -75,10 +89,15 @@ fn forwarded(upstream: &ErrorData, name: &str) -> ErrorData {
         .filter(|character| !character.is_control())
         .take(MAX_MESSAGE)
         .collect();
-    ErrorData::new(upstream.code, message, normative(upstream, name))
+    let code = if surface.is_modern() && upstream.code == ErrorCode::RESOURCE_NOT_FOUND {
+        ErrorCode::INVALID_PARAMS
+    } else {
+        upstream.code
+    };
+    ErrorData::new(code, message, normative(upstream, name, scope))
 }
 
-fn normative(upstream: &ErrorData, name: &str) -> Option<serde_json::Value> {
+fn normative(upstream: &ErrorData, name: &str, scope: Scope) -> Option<serde_json::Value> {
     let data = upstream.data.as_ref()?;
     match upstream.code {
         URL_ELICITATION_REQUIRED => {
@@ -86,6 +105,10 @@ fn normative(upstream: &ErrorData, name: &str) -> Option<serde_json::Value> {
             Some(serde_json::json!({ "elicitations": elicitations }))
         }
         ErrorCode::RESOURCE_NOT_FOUND => {
+            let uri = data.get("uri")?.as_str()?;
+            Some(serde_json::json!({ "uri": resource_uri(name, uri) }))
+        }
+        ErrorCode::INVALID_PARAMS if scope == Scope::ReadResource => {
             let uri = data.get("uri")?.as_str()?;
             Some(serde_json::json!({ "uri": resource_uri(name, uri) }))
         }
@@ -103,7 +126,12 @@ mod tests {
             format!("bad\u{1b}[31m\nargument{}", "x".repeat(2 * MAX_MESSAGE)),
             Some(serde_json::json!({ "secret": "provider-data" })),
         );
-        let error = classify(&anyhow::Error::new(ServiceError::McpError(upstream)), "git");
+        let error = classify(
+            &anyhow::Error::new(ServiceError::McpError(upstream)),
+            "git",
+            Surface::Modern,
+            Scope::General,
+        );
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
         assert!(error.message.starts_with("bad[31margument"));
         assert_eq!(error.message.chars().count(), MAX_MESSAGE);
@@ -113,7 +141,12 @@ mod tests {
 
     fn upstream(code: ErrorCode, data: serde_json::Value) -> ErrorData {
         let error = ErrorData::new(code, "upstream", Some(data));
-        classify(&anyhow::Error::new(ServiceError::McpError(error)), "git")
+        classify(
+            &anyhow::Error::new(ServiceError::McpError(error)),
+            "git",
+            Surface::Modern,
+            Scope::General,
+        )
     }
 
     #[test]
@@ -145,8 +178,38 @@ mod tests {
             ErrorCode::RESOURCE_NOT_FOUND,
             serde_json::json!({"uri": "file:///a", "secret": "x"}),
         );
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
         let expected = serde_json::json!({"uri": resource_uri("git", "file:///a")});
         assert_eq!(error.data.unwrap(), expected);
+        let legacy = classify(
+            &anyhow::Error::new(ServiceError::McpError(ErrorData::new(
+                ErrorCode::RESOURCE_NOT_FOUND,
+                "missing",
+                Some(serde_json::json!({"uri": "file:///a"})),
+            ))),
+            "git",
+            Surface::Legacy,
+            Scope::General,
+        );
+        assert_eq!(legacy.code, ErrorCode::RESOURCE_NOT_FOUND);
+        assert_eq!(legacy.data.unwrap(), expected);
+        let read_invalid = classify(
+            &anyhow::Error::new(ServiceError::McpError(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                "missing",
+                Some(serde_json::json!({"uri": "file:///a", "secret": "x"})),
+            ))),
+            "git",
+            Surface::Modern,
+            Scope::ReadResource,
+        );
+        assert_eq!(read_invalid.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(read_invalid.data.unwrap(), expected);
+        let tool_invalid = upstream(
+            ErrorCode::INVALID_PARAMS,
+            serde_json::json!({"uri": "file:///a"}),
+        );
+        assert!(tool_invalid.data.is_none());
         let error = upstream(ErrorCode::RESOURCE_NOT_FOUND, serde_json::json!({"uri": 1}));
         assert!(error.data.is_none());
     }
@@ -155,19 +218,38 @@ mod tests {
     async fn relay_failures_are_tagged_by_kind() {
         let tag = |error: ErrorData| error.data.unwrap()["relay"].clone();
         assert_eq!(
-            tag(classify(&anyhow::anyhow!("closed"), "git")),
+            tag(classify(
+                &anyhow::anyhow!("closed"),
+                "git",
+                Surface::Modern,
+                Scope::General
+            )),
             "unavailable"
         );
         let elapsed = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
             .await
             .unwrap_err();
         let elapsed = anyhow::Error::new(elapsed).context("connect upstream");
-        assert_eq!(tag(classify(&elapsed, "git")), "timeout");
+        assert_eq!(
+            tag(classify(&elapsed, "git", Surface::Modern, Scope::General)),
+            "timeout"
+        );
         let unsupported = anyhow::Error::new(Relay::Unsupported.error("task results"));
-        assert_eq!(tag(classify(&unsupported, "git")), "unsupported");
+        assert_eq!(
+            tag(classify(
+                &unsupported,
+                "git",
+                Surface::Modern,
+                Scope::General
+            )),
+            "unsupported"
+        );
         let unknown = Relay::UnknownUpstream.error("unknown upstream");
         assert_eq!(unknown.code, ErrorCode::INVALID_PARAMS);
         assert_eq!(tag(unknown), "unknown_upstream");
+        let expired = Relay::Expired.error("input request expired; call again");
+        assert_eq!(expired.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(tag(expired), "expired");
         for (relay, expected) in [
             (Relay::Busy, "busy"),
             (Relay::Cancelled, "cancelled"),

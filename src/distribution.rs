@@ -232,11 +232,12 @@ async fn install_response(
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options
+    let file = options
         .open(&staged)
         .await
         .context("cannot stage update beside binary; containers should update their image")?;
     let result = async {
+        let mut file = file;
         let mut digest = Sha256::new();
         let mut received = 0_u64;
         while let Some(chunk) = response
@@ -261,6 +262,7 @@ async fn install_response(
             file.set_permissions(std::fs::Permissions::from_mode(0o755))
                 .await?;
         }
+        drop(file);
         crate::storage::replace_exe(&staged, destination)
             .await
             .context("cannot replace binary")?;

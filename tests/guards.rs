@@ -26,9 +26,39 @@ fn toml_comments(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Quote {
+    Single,
+    Double,
+}
+
 fn powershell_comments(text: &str) -> Result<(), &'static str> {
-    if text.contains("<#") || text.lines().any(|line| line.trim_start().starts_with('#')) {
-        return Err("GEN-CS-001: PowerShell files contain no comments");
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(Quote::Single) => {
+                if ch == '\'' && chars.next_if_eq(&'\'').is_none() {
+                    quote = None;
+                }
+            }
+            Some(Quote::Double) => {
+                if ch == '`' {
+                    let _ = chars.next();
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' => quote = Some(Quote::Single),
+                '"' => quote = Some(Quote::Double),
+                '#' => return Err("GEN-CS-001: PowerShell files contain no comments"),
+                '<' if chars.peek() == Some(&'#') => {
+                    return Err("GEN-CS-001: PowerShell files contain no comments");
+                }
+                _ => {}
+            },
+        }
     }
     Ok(())
 }
@@ -153,10 +183,14 @@ fn toml_comment_guard_rejects_comment_lines_only() {
 
 #[test]
 fn powershell_comment_guard_rejects_line_and_block_comments() {
-    assert!(powershell_comments("$x = 'a#b'\nWrite-Host \"#\"\n").is_ok());
+    assert!(powershell_comments("$x = 'a#b'\n$y = 'it''s # ok'\nWrite-Host \"`\"#<#\"\n").is_ok());
     assert!(powershell_comments("# note\n$x = 1\n").is_err());
     assert!(powershell_comments("$x = 1\n    #requires -Version 5\n").is_err());
+    assert!(powershell_comments("$x = 1 # trailing\n").is_err());
+    assert!(powershell_comments("$x = 'a#b' # trailing\n").is_err());
+    assert!(powershell_comments("$x = \"a``\" # trailing\n").is_err());
     assert!(powershell_comments("<# block #>\n").is_err());
+    assert!(powershell_comments("$x = 1 <# inline block #>\n").is_err());
 }
 
 #[test]

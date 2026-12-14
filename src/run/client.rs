@@ -1,8 +1,9 @@
 use rmcp::model::{
-    ArgumentInfo, CallToolRequestParams, CallToolResponse, ClientConfig, CompleteRequestParams,
-    CompleteResult, GetPromptRequestParams, GetPromptResponse, JsonObject, PaginatedRequestParams,
-    Prompt, ReadResourceRequestParams, ReadResourceResponse, Reference, RequestMetaObject,
-    Resource, ResourceTemplate, Tool,
+    ArgumentInfo, CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig,
+    CompleteRequestParams, CompleteResult, GetPromptRequestParams, GetPromptResponse,
+    Implementation, JsonObject, PaginatedRequestParams, Prompt, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, Reference, RequestMetaObject, Resource,
+    ResourceTemplate, Tool,
 };
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
@@ -36,10 +37,14 @@ pub(crate) async fn connect(endpoint: String, token: &str) -> Result<Client, Fai
         http,
         StreamableHttpClientTransportConfig::with_uri(endpoint).auth_header(token),
     );
-    crate::upstream::client_config()
-        .serve_with_lifecycle(transport, crate::upstream::lifecycle())
-        .await
-        .map_err(|_| unreachable())
+    ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
+    )
+    .with_protocol_version(ProtocolVersion::V_2026_07_28)
+    .serve_with_lifecycle(transport, crate::upstream::lifecycle())
+    .await
+    .map_err(|_| unreachable())
 }
 
 fn scoped(server: &str) -> Option<PaginatedRequestParams> {

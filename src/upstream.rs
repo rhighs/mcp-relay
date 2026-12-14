@@ -1,19 +1,26 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::model::{
+    ClientCapabilities, ClientConfig, ElicitationCapability, ErrorCode, FormElicitationCapability,
+    Implementation, ProtocolVersion, UrlElicitationCapability,
+};
+use rmcp::service::{ClientInitializeError, Peer, RoleClient, RunningService};
 use rmcp::transport::auth::{AuthClient, AuthorizationManager};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use tokio::sync::Mutex;
 
 use crate::config::{Auth, Upstream};
-use crate::progress::{Progress, UpstreamClient};
+use crate::progress::{Inbox, Progress, UpstreamClient};
 use crate::storage::Credentials;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(not(windows))]
 const RUNTIME_ENV: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG"];
@@ -41,6 +48,7 @@ type Running = RunningService<RoleClient, UpstreamClient>;
 pub(crate) struct Connection {
     config: Upstream,
     progress: Progress,
+    inbox: Inbox,
     running: Mutex<Option<Running>>,
 }
 
@@ -49,12 +57,17 @@ impl Connection {
         Self {
             config,
             progress: Progress::default(),
+            inbox: Inbox::default(),
             running: Mutex::new(None),
         }
     }
 
     pub(crate) fn progress(&self) -> &Progress {
         &self.progress
+    }
+
+    pub(crate) fn inbox(&self) -> &Inbox {
+        &self.inbox
     }
 
     pub(crate) async fn peer(
@@ -84,6 +97,7 @@ impl Connection {
         let handler = UpstreamClient {
             info: client_config(),
             progress: self.progress.clone(),
+            inbox: self.inbox.clone(),
         };
         let client =
             tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.config, vault, name, handler))
@@ -109,7 +123,32 @@ impl Connection {
     }
 }
 
-pub(crate) async fn connect<S: rmcp::ClientHandler>(
+pub(crate) trait Handler: rmcp::ClientHandler + Clone {
+    fn for_legacy(self) -> Self;
+}
+
+impl Handler for ClientConfig {
+    fn for_legacy(self) -> Self {
+        self.with_protocol_version(ProtocolVersion::V_2025_11_25)
+    }
+}
+
+impl Handler for UpstreamClient {
+    fn for_legacy(mut self) -> Self {
+        let capabilities = ClientCapabilities::builder()
+            .enable_elicitation_with(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::new())
+                    .with_url(UrlElicitationCapability::new()),
+            )
+            .build();
+        self.info = ClientConfig::new(capabilities, self.info.client_info)
+            .with_protocol_version(ProtocolVersion::V_2025_11_25);
+        self
+    }
+}
+
+pub(crate) async fn connect<S: Handler>(
     config: &Upstream,
     vault: &crate::vault::Vault,
     name: &str,
@@ -117,36 +156,15 @@ pub(crate) async fn connect<S: rmcp::ClientHandler>(
 ) -> Result<RunningService<RoleClient, S>> {
     match config {
         Upstream::Stdio { command, args } => {
-            #[cfg(windows)]
-            let mut process = {
-                let mut process = tokio::process::Command::new(resolve(
-                    command,
-                    std::env::var_os("PATH").as_deref(),
-                    std::env::var_os("PATHEXT").as_deref(),
-                ));
-                process.creation_flags(CREATE_NO_WINDOW);
-                process
-            };
-            #[cfg(not(windows))]
-            let mut process = tokio::process::Command::new(command);
-            process.args(args).kill_on_drop(true).env_clear();
-            for key in RUNTIME_ENV {
-                if let Some(value) = std::env::var_os(key) {
-                    process.env(key, value);
-                }
-            }
+            let mut variables = BTreeMap::new();
             if let Some(bytes) = vault.read(name, &config.binding(name)?).await? {
-                let variables: std::collections::BTreeMap<String, String> =
-                    serde_json::from_slice(&bytes)?;
-                for (key, value) in variables {
+                let stored: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
+                for (key, value) in stored {
                     crate::credentials::valid_env_name(&key)?;
-                    process.env(key, value);
+                    variables.insert(key, value);
                 }
             }
-            let (transport, _) = TokioChildProcess::builder(process)
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
-            Ok(handler.serve_with_lifecycle(transport, lifecycle()).await?)
+            serve(handler, || spawn_stdio(command, args, &variables)).await
         }
         Upstream::Http { url, auth } => {
             let http = reqwest::Client::builder()
@@ -164,24 +182,106 @@ pub(crate) async fn connect<S: rmcp::ClientHandler>(
                 }
                 transport.auth_header = Some(token.to_owned());
             }
-            let mut authorization = AuthorizationManager::new(url).await?;
-            authorization.set_credential_store(Credentials::new(vault.clone(), name, url));
             if *auth == Auth::Oauth {
+                let mut authorization = AuthorizationManager::new(url).await?;
+                authorization.set_credential_store(Credentials::new(vault.clone(), name, url));
                 if !authorization.initialize_from_store().await? {
                     bail!("run auth login for {name}");
                 }
                 let client = AuthClient::new(http, authorization);
-                let transport = StreamableHttpClientTransport::with_client(client, transport);
-                return Ok(handler.serve_with_lifecycle(transport, lifecycle()).await?);
+                return serve(handler, || {
+                    Ok(StreamableHttpClientTransport::with_client(
+                        client.clone(),
+                        transport.clone(),
+                    ))
+                })
+                .await;
             }
-            Ok(handler
-                .serve_with_lifecycle(
-                    StreamableHttpClientTransport::with_client(http, transport),
-                    lifecycle(),
-                )
-                .await?)
+            serve(handler, || {
+                Ok(StreamableHttpClientTransport::with_client(
+                    http.clone(),
+                    transport.clone(),
+                ))
+            })
+            .await
         }
     }
+}
+
+fn fallback_to_legacy(error: &ClientInitializeError) -> bool {
+    if error.is_authorization_required() {
+        return false;
+    }
+    match error {
+        ClientInitializeError::NoCompatibleProtocolVersion {
+            server_supported, ..
+        } => server_supported.iter().any(ProtocolVersion::has_initialize),
+        ClientInitializeError::JsonRpcError(error) => {
+            error.code != ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY
+                && error.code != ErrorCode::HEADER_MISMATCH
+        }
+        ClientInitializeError::ConnectionClosed(_)
+        | ClientInitializeError::LegacyFallbackFailed { .. } => true,
+        _ => false,
+    }
+}
+
+async fn serve<S, T, E, A>(
+    handler: S,
+    mut transport: impl FnMut() -> Result<T>,
+) -> Result<RunningService<RoleClient, S>>
+where
+    S: Handler,
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match tokio::time::timeout(
+        DISCOVER_TIMEOUT,
+        handler
+            .clone()
+            .serve_with_lifecycle(transport()?, lifecycle()),
+    )
+    .await
+    {
+        Ok(Ok(running)) => Ok(running),
+        Ok(Err(error)) if !fallback_to_legacy(&error) => Err(error.into()),
+        Err(_) | Ok(Err(_)) => Ok(handler
+            .for_legacy()
+            .serve_with_lifecycle(transport()?, ClientLifecycleMode::Initialize)
+            .await?),
+    }
+}
+
+fn spawn_stdio(
+    command: &str,
+    args: &[String],
+    variables: &BTreeMap<String, String>,
+) -> Result<TokioChildProcess> {
+    #[cfg(windows)]
+    let mut process = {
+        let mut process = tokio::process::Command::new(resolve(
+            command,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        ));
+        process.creation_flags(CREATE_NO_WINDOW);
+        process
+    };
+    #[cfg(not(windows))]
+    let mut process = tokio::process::Command::new(command);
+    process.args(args).kill_on_drop(true).env_clear();
+    for key in RUNTIME_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            process.env(key, value);
+        }
+    }
+    for (key, value) in variables {
+        process.env(key, value);
+    }
+    let (transport, _) = TokioChildProcess::builder(process)
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(transport)
 }
 
 #[cfg(windows)]
@@ -190,22 +290,36 @@ fn resolve(
     path: Option<&std::ffi::OsStr>,
     pathext: Option<&std::ffi::OsStr>,
 ) -> std::path::PathBuf {
-    let exts: Vec<String> = if std::path::Path::new(command).extension().is_some() {
-        vec![String::new()]
-    } else {
-        pathext
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
-            .filter(|ext| !ext.is_empty())
-            .map(str::to_owned)
-            .collect()
+    let pathext: Vec<String> = pathext
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .filter(|ext| !ext.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let exts: Vec<String> = match std::path::Path::new(command)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some(ext)
+            if pathext
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(&format!(".{ext}"))) =>
+        {
+            vec![String::new()]
+        }
+        Some(_) => std::iter::once(String::new()).chain(pathext).collect(),
+        None => pathext,
     };
     let dirs: Vec<std::path::PathBuf> = if command.contains(['\\', '/']) {
         vec![std::path::PathBuf::new()]
     } else {
-        path.map(|path| std::env::split_paths(path).collect())
-            .unwrap_or_default()
+        path.map(|path| {
+            std::env::split_paths(path)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
     };
     dirs.iter()
         .flat_map(|dir| {
@@ -218,51 +332,20 @@ fn resolve(
 
 pub(crate) type Connections = std::collections::BTreeMap<String, Arc<Connection>>;
 
-pub(crate) fn client_config() -> rmcp::model::ClientConfig {
-    rmcp::model::ClientConfig::new(
-        rmcp::model::ClientCapabilities::default(),
-        rmcp::model::Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
+pub(crate) fn client_config() -> ClientConfig {
+    ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
     )
-    .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
+    .with_protocol_version(ProtocolVersion::V_2026_07_28)
 }
 
 pub(crate) fn lifecycle() -> ClientLifecycleMode {
-    ClientLifecycleMode::Auto {
-        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(rmcp::model::ProtocolVersion::V_2025_11_25),
+    ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
     }
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_walks_path_in_pathext_order() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("tool.cmd"), b"").unwrap();
-        std::fs::write(dir.path().join("tool.exe"), b"").unwrap();
-        let path = std::env::join_paths([dir.path()]).unwrap();
-        assert_eq!(
-            resolve("tool", Some(&path), Some(".EXE;.CMD".as_ref())),
-            dir.path().join("tool.EXE")
-        );
-        assert_eq!(
-            resolve("tool", Some(&path), Some(".CMD;.EXE".as_ref())),
-            dir.path().join("tool.CMD")
-        );
-        assert_eq!(
-            resolve("tool.cmd", Some(&path), None),
-            dir.path().join("tool.cmd")
-        );
-        let direct = dir.path().join("tool");
-        assert_eq!(
-            resolve(direct.to_str().unwrap(), None, None),
-            direct.with_extension("EXE")
-        );
-        assert_eq!(
-            resolve("missing", Some(&path), None),
-            std::path::PathBuf::from("missing")
-        );
-    }
-}
+#[cfg(test)]
+#[path = "upstream_tests.rs"]
+mod tests;

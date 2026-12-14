@@ -6,13 +6,16 @@ use rmcp::model::{
     CallToolResponse, CallToolResult, CancelledNotificationParam, ClientCapabilities,
     ClientRequest, ContentBlock, GetPromptResponse, InputRequest, InputRequiredResult, MetaObject,
     ProgressNotificationParam, ProgressToken, ProtocolVersion, ReadResourceResponse, RequestId,
-    RequestMetaObject, ResourceContents, ServerResult,
+    RequestMetaObject, ResourceContents, ResultType, ServerResult,
 };
 use rmcp::service::{Peer, PeerRequestOptions, RequestContext, RoleClient, RoleServer};
 
+use super::Surface;
 use super::failure::Relay;
+use super::legacy::{Key, Parked, send_legacy};
 use crate::naming::resource_uri;
-use crate::progress::{Progress, Subscription};
+use crate::progress::{Progress, Subscription, supports_elicitation};
+use crate::upstream::Connection;
 
 const LIFECYCLE_PREFIX: &str = "io.modelcontextprotocol/";
 
@@ -22,21 +25,36 @@ const PROGRESS_TOKEN: &str = "progressToken";
 
 pub(crate) async fn send(
     peer: &Peer<RoleClient>,
-    progress: &Progress,
+    connection: &Connection,
+    parked: &Parked,
+    key: Option<Key>,
     context: &RequestContext<RoleServer>,
     request: ClientRequest,
 ) -> Result<ServerResult> {
-    let mut meta = forwarded_meta(&context.meta);
-    if let Some(capabilities) = mirrored(&context.meta).filter(|_| modern(peer)) {
-        meta.set_client_capabilities(capabilities);
+    if !modern(peer) {
+        return send_legacy(peer, connection, parked, key, context, request).await;
     }
+    let mut meta = forwarded_meta(&context.meta);
+    let capabilities = if Surface::of(context).is_modern() {
+        mirrored(&context.meta).unwrap_or_default()
+    } else {
+        ClientCapabilities::default()
+    };
+    meta.set_client_capabilities(capabilities);
+    send_direct(peer, connection.progress(), context, meta, request).await
+}
+
+pub(super) async fn send_direct(
+    peer: &Peer<RoleClient>,
+    progress: &Progress,
+    context: &RequestContext<RoleServer>,
+    meta: RequestMetaObject,
+    request: ClientRequest,
+) -> Result<ServerResult> {
     let handle = peer
         .send_request_with_option(request, PeerRequestOptions::no_options().with_meta(meta))
         .await?;
-    let mut abandon = Abandon {
-        peer: peer.clone(),
-        id: Some(handle.id.clone()),
-    };
+    let mut abandon = Abandon::new(peer.clone(), handle.id.clone());
     let subscription = context
         .meta
         .get_progress_token()
@@ -46,7 +64,7 @@ pub(crate) async fn send(
         None => response.await,
         Some((token, mut subscription)) => pump(context, token, &mut subscription, response).await,
     };
-    abandon.id = None;
+    abandon.disarm();
     Ok(result?)
 }
 
@@ -75,7 +93,7 @@ async fn pump(
     }
 }
 
-fn advances(last: &mut Option<f64>, progress: f64) -> bool {
+pub(super) fn advances(last: &mut Option<f64>, progress: f64) -> bool {
     if last.is_some_and(|last| progress <= last) {
         return false;
     }
@@ -83,9 +101,19 @@ fn advances(last: &mut Option<f64>, progress: f64) -> bool {
     true
 }
 
-struct Abandon {
+pub(super) struct Abandon {
     peer: Peer<RoleClient>,
     id: Option<RequestId>,
+}
+
+impl Abandon {
+    pub(super) fn new(peer: Peer<RoleClient>, id: RequestId) -> Self {
+        Self { peer, id: Some(id) }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.id = None;
+    }
 }
 
 impl Drop for Abandon {
@@ -106,13 +134,13 @@ impl Drop for Abandon {
     }
 }
 
-fn modern(peer: &Peer<RoleClient>) -> bool {
+pub(super) fn modern(peer: &Peer<RoleClient>) -> bool {
     peer.peer_info().is_some_and(|info| {
         info.protocol_version.as_str() >= ProtocolVersion::V_2026_07_28.as_str()
     })
 }
 
-fn forwarded_meta(meta: &RequestMetaObject) -> RequestMetaObject {
+pub(super) fn forwarded_meta(meta: &RequestMetaObject) -> RequestMetaObject {
     let kept = meta
         .iter()
         .filter(|(key, _)| {
@@ -140,7 +168,11 @@ fn mirrored(meta: &RequestMetaObject) -> Option<ClientCapabilities> {
 fn input_required(
     result: InputRequiredResult,
     meta: &RequestMetaObject,
+    surface: Surface,
 ) -> Result<InputRequiredResult> {
+    if !surface.is_modern() {
+        return Err(unsupported());
+    }
     let Some(capabilities) = mirrored(meta) else {
         return Err(unsupported());
     };
@@ -150,7 +182,10 @@ fn input_required(
         .flatten()
         .all(|(_, request)| match request {
             InputRequest::CreateMessage(_) => capabilities.sampling.is_some(),
-            InputRequest::Elicitation(_) => capabilities.elicitation.is_some(),
+            InputRequest::Elicitation(elicit) => capabilities
+                .elicitation
+                .as_ref()
+                .is_some_and(|capability| supports_elicitation(capability, &elicit.params)),
             InputRequest::ListRoots(_) => capabilities.roots.is_some(),
             _ => false,
         });
@@ -160,7 +195,7 @@ fn input_required(
     Ok(result)
 }
 
-fn unsupported() -> anyhow::Error {
+pub(super) fn unsupported() -> anyhow::Error {
     anyhow::Error::new(
         Relay::Unsupported.error("upstream needs input or a task this client did not declare"),
     )
@@ -169,10 +204,12 @@ fn unsupported() -> anyhow::Error {
 pub(crate) fn tool(
     result: ServerResult,
     meta: &RequestMetaObject,
+    surface: Surface,
     upstream: &str,
 ) -> Result<CallToolResponse> {
     match result {
         ServerResult::CallToolResult(mut result) => {
+            result.result_type.get_or_insert(ResultType::COMPLETE);
             result
                 .content
                 .iter_mut()
@@ -183,7 +220,7 @@ pub(crate) fn tool(
             Vec::new(),
         ))),
         ServerResult::InputRequiredResult(result) => Ok(CallToolResponse::InputRequired(
-            input_required(result, meta)?,
+            input_required(result, meta, surface)?,
         )),
         ServerResult::CreateTaskResult(_) => Err(unsupported()),
         _ => Err(ServiceError::UnexpectedResponse.into()),
@@ -193,17 +230,19 @@ pub(crate) fn tool(
 pub(crate) fn prompt(
     result: ServerResult,
     meta: &RequestMetaObject,
+    surface: Surface,
     upstream: &str,
 ) -> Result<GetPromptResponse> {
     match result {
         ServerResult::GetPromptResult(mut result) => {
+            result.result_type.get_or_insert(ResultType::COMPLETE);
             for message in &mut result.messages {
                 rewrite_block(&mut message.content, upstream);
             }
             Ok(GetPromptResponse::Complete(result))
         }
         ServerResult::InputRequiredResult(result) => Ok(GetPromptResponse::InputRequired(
-            input_required(result, meta)?,
+            input_required(result, meta, surface)?,
         )),
         _ => Err(ServiceError::UnexpectedResponse.into()),
     }
@@ -212,17 +251,19 @@ pub(crate) fn prompt(
 pub(crate) fn resource(
     result: ServerResult,
     meta: &RequestMetaObject,
+    surface: Surface,
     upstream: &str,
 ) -> Result<ReadResourceResponse> {
     match result {
         ServerResult::ReadResourceResult(mut result) => {
+            result.result_type.get_or_insert(ResultType::COMPLETE);
             for contents in &mut result.contents {
                 rewrite_contents(contents, upstream);
             }
             Ok(ReadResourceResponse::Complete(result))
         }
         ServerResult::InputRequiredResult(result) => Ok(ReadResourceResponse::InputRequired(
-            input_required(result, meta)?,
+            input_required(result, meta, surface)?,
         )),
         _ => Err(ServiceError::UnexpectedResponse.into()),
     }
@@ -316,22 +357,26 @@ mod tests {
         let elicit = downstream_meta(serde_json::json!({"elicitation": {}}));
         let result = ServerResult::InputRequiredResult(input_required_result("elicitation/create"));
         assert!(matches!(
-            tool(result.clone(), &elicit, "git").unwrap(),
+            tool(result.clone(), &elicit, Surface::Modern, "git").unwrap(),
             CallToolResponse::InputRequired(_)
         ));
+        assert_eq!(
+            relay_tag(&tool(result.clone(), &elicit, Surface::Legacy, "git").unwrap_err()),
+            "unsupported"
+        );
         let sampling = downstream_meta(serde_json::json!({"sampling": {}}));
         assert_eq!(
-            relay_tag(&tool(result.clone(), &sampling, "git").unwrap_err()),
+            relay_tag(&tool(result.clone(), &sampling, Surface::Modern, "git").unwrap_err()),
             "unsupported"
         );
         let none = downstream_meta(serde_json::json!({}));
         assert_eq!(
-            relay_tag(&prompt(result, &none, "git").unwrap_err()),
+            relay_tag(&prompt(result, &none, Surface::Modern, "git").unwrap_err()),
             "unsupported"
         );
         let sample =
             ServerResult::InputRequiredResult(input_required_result("sampling/createMessage"));
-        assert!(resource(sample, &sampling, "git").is_ok());
+        assert!(resource(sample, &sampling, Surface::Modern, "git").is_ok());
     }
 
     #[test]
@@ -344,6 +389,7 @@ mod tests {
         let error = tool(
             ServerResult::CreateTaskResult(task),
             &RequestMetaObject::new(),
+            Surface::Modern,
             "git",
         )
         .unwrap_err();
@@ -360,7 +406,7 @@ mod tests {
         .unwrap();
         let result = ServerResult::CallToolResult(CallToolResult::success(content));
         let CallToolResponse::Complete(result) =
-            tool(result, &RequestMetaObject::new(), "git").unwrap()
+            tool(result, &RequestMetaObject::new(), Surface::Modern, "git").unwrap()
         else {
             panic!("expected a complete result");
         };

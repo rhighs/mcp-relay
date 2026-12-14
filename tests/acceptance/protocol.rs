@@ -266,3 +266,43 @@ async fn input_required_results_pass_through_only_for_declared_capabilities() {
     assert_eq!(error.data.unwrap()["relay"], "unsupported");
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn modern_upstreams_see_only_mirrored_capabilities() {
+    let mut relay = Relay::with_stdio_fixture().await;
+    relay.start().await;
+    let meta_call = || {
+        let mut request = CallToolRequestParams::new("stdio__echo");
+        request.arguments =
+            Some(serde_json::from_value(serde_json::json!({"meta": true})).unwrap());
+        request
+    };
+    let client = relay.client().await;
+    let response = client.call_tool(meta_call()).await.unwrap();
+    let seen: serde_json::Value =
+        serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        seen["io.modelcontextprotocol/clientCapabilities"],
+        serde_json::json!({})
+    );
+    let Err(ServiceError::McpError(error)) = client
+        .call_tool_once(CallToolRequestParams::new("stdio__ask"))
+        .await
+    else {
+        panic!("undeclared input must be rejected");
+    };
+    assert_eq!(error.data.unwrap()["relay"], "unsupported");
+    client.cancel().await.unwrap();
+
+    let (handler, _received) =
+        downstream(ClientCapabilities::builder().enable_elicitation().build());
+    let client = relay.client_with(handler).await;
+    let response = client.call_tool(meta_call()).await.unwrap();
+    let seen: serde_json::Value =
+        serde_json::from_str(&response.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        seen["io.modelcontextprotocol/clientCapabilities"],
+        serde_json::json!({"elicitation": {}})
+    );
+    client.cancel().await.unwrap();
+}

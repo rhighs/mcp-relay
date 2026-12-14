@@ -179,7 +179,7 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
         Command::Keygen { out } => crate::vault::keygen(&out).await,
         Command::Service { command } => match command {
             ServiceCommand::Install => crate::service::install(&home, key_file).await,
-            ServiceCommand::Restart => crate::service::restart(&Config::load(&home).await?).await,
+            ServiceCommand::Restart => crate::service::restart(&home).await,
             ServiceCommand::Uninstall => crate::service::uninstall().await,
         },
         Command::Add {
@@ -372,7 +372,7 @@ async fn doctor(config: &Config, vault: &Vault) -> Result<()> {
     let mut failed = false;
     for (name, upstream) in &config.upstreams {
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            crate::upstream::CONNECT_TIMEOUT,
             crate::upstream::connect(upstream, vault, name, crate::upstream::client_config()),
         )
         .await;

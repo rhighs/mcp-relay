@@ -18,6 +18,8 @@ use crate::gateway::Gateway;
 
 pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 
+pub(crate) const BIND_RETRY: Duration = Duration::from_secs(SHUTDOWN_DRAIN.as_secs() + 2);
+
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = Config::load(home).await?;
     let vault = crate::vault::Vault::open(home, key_file).await?;
@@ -68,7 +70,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
 }
 
 async fn bind(addr: std::net::SocketAddr) -> Result<tokio::net::TcpListener> {
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + BIND_RETRY;
     loop {
         match tokio::net::TcpListener::bind(addr).await {
             Err(err)

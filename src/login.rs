@@ -62,13 +62,11 @@ pub(crate) async fn login(
         .await
         .context("discover/register OAuth client")?;
     let authorization_url = oauth.get_authorization_url().await?;
-    let csrf = query_value(
-        url::Url::parse(&authorization_url)?
-            .query()
-            .unwrap_or_default(),
-        "state",
-    )
-    .context("authorization URL has no state")?;
+    let parsed_url = url::Url::parse(&authorization_url)?;
+    validate_authorization_url(&parsed_url)?;
+    let authorization_url = parsed_url.to_string();
+    let csrf = query_value(parsed_url.query().unwrap_or_default(), "state")
+        .context("authorization URL has no state")?;
     let (sender, mut receiver) = mpsc::channel(1);
     let state = CallbackState {
         oauth: Arc::new(Mutex::new(oauth)),
@@ -87,17 +85,12 @@ pub(crate) async fn login(
             .await
     });
     println!("Authorize {name}:\n{authorization_url}");
-    let browser = std::env::var_os("BROWSER").unwrap_or_else(|| {
-        if cfg!(target_os = "macos") {
-            "open".into()
-        } else if cfg!(windows) {
-            "explorer.exe".into()
-        } else {
-            "xdg-open".into()
-        }
-    });
-    let _ = tokio::process::Command::new(browser)
-        .arg(&authorization_url)
+    let (program, args) = browser_command(
+        std::env::var_os("BROWSER").filter(|value| !value.is_empty()),
+        &authorization_url,
+    );
+    let _ = tokio::process::Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -161,6 +154,41 @@ async fn callback(
     }
     let _ = sender.try_send(Ok(()));
     (StatusCode::OK, "Connected. You can close this tab.")
+}
+
+fn validate_authorization_url(url: &url::Url) -> Result<()> {
+    let local = url
+        .host_str()
+        .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "[::1]");
+    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+        bail!("authorization URL requires HTTPS, except loopback HTTP");
+    }
+    Ok(())
+}
+
+fn browser_command(
+    override_browser: Option<std::ffi::OsString>,
+    url: &str,
+) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+    browser_command_for(std::env::consts::OS, override_browser, url)
+}
+
+fn browser_command_for(
+    os: &str,
+    override_browser: Option<std::ffi::OsString>,
+    url: &str,
+) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+    if let Some(browser) = override_browser {
+        return (browser, vec![url.into()]);
+    }
+    match os {
+        "macos" => ("open".into(), vec![url.into()]),
+        "windows" => (
+            "rundll32.exe".into(),
+            vec!["url.dll,FileProtocolHandler".into(), url.into()],
+        ),
+        _ => ("xdg-open".into(), vec![url.into()]),
+    }
 }
 
 fn query_value(query: &str, name: &str) -> Option<String> {
@@ -235,5 +263,52 @@ mod tests {
                 .is_err()
         );
         assert!(callback_outcome("code=abc").await.is_err());
+    }
+
+    #[test]
+    fn authorization_url_allows_only_https_or_loopback_http() {
+        for valid in [
+            "https://auth.example/authorize?state=1&scope=a,b",
+            "http://localhost:8080/authorize?state=1",
+            "http://127.0.0.1:8080/authorize?state=1",
+            "http://[::1]:8080/authorize?state=1",
+        ] {
+            let parsed = url::Url::parse(valid).unwrap();
+            assert!(validate_authorization_url(&parsed).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "http://auth.example/authorize?state=1",
+            "file://attacker.example/share/x?state=1",
+            "ms-appinstaller:?source=https://attacker.example/evil.appinstaller&state=1",
+            "search-ms:query=x&state=1",
+            "javascript:alert(1)?state=1",
+        ] {
+            let parsed = url::Url::parse(invalid).unwrap();
+            assert!(validate_authorization_url(&parsed).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn browser_dispatch_uses_rundll32_on_windows_and_honours_override() {
+        let url = "https://auth.example/authorize?scope=a,b&state=1";
+        assert_eq!(
+            browser_command_for("windows", None, url),
+            (
+                "rundll32.exe".into(),
+                vec!["url.dll,FileProtocolHandler".into(), url.into()]
+            )
+        );
+        assert_eq!(
+            browser_command_for("macos", None, url),
+            ("open".into(), vec![url.into()])
+        );
+        assert_eq!(
+            browser_command_for("linux", None, url),
+            ("xdg-open".into(), vec![url.into()])
+        );
+        assert_eq!(
+            browser_command_for("windows", Some("custom.exe".into()), url),
+            ("custom.exe".into(), vec![url.into()])
+        );
     }
 }

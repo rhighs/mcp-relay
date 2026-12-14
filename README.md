@@ -202,29 +202,40 @@ Each failure has its own exit code, so scripts can react without parsing output:
 
 ## Protocol support
 
-mcp-relay targets MCP `2026-07-28` on the official
-[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) SDK and negotiates older revisions.
+mcp-relay exposes MCP `2026-07-28` on the official
+[`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) SDK and maps every upstream revision
+(`2024-11-05` through `2026-07-28`) onto it, while still negotiating older downstream clients.
 
 | Supported | Not supported |
 | --- | --- |
-| HTTP and stdio servers | tasks |
-| tools, prompts, resources, and resource templates | subscriptions and list-changed notifications |
-| completion | server-to-client requests from MCP 2025-11-25 |
-| progress notifications | logging |
-| elicitation, sampling, and roots as `input_required` | server instructions |
-| OAuth with discovery, dynamic registration, PKCE, and refresh | |
+| Streamable HTTP and stdio servers | legacy HTTP+SSE transport (`2024-11-05`) |
+| tools, prompts, resources, and resource templates | tasks |
+| structured output, titles, icons, and annotations | subscriptions and list-changed notices |
+| completion and progress notifications | legacy sampling and roots requests |
+| `input_required` and legacy elicitation / `-32042` | logging |
+| OAuth (discovery, DCR, PKCE, and refresh) | server instructions |
 
 <details>
 <summary>How requests are routed</summary>
 
-- Catalogues query every server in parallel. A slow or broken server is left out and logged, and
-  the others still answer.
+- Catalogues query every server in parallel without SDK response caching, so lists are always live.
+  A slow or broken server is left out and logged, and the others still answer.
 - Resources are addressed as `mcp-relay://SERVER/?uri=URI` and templates as
-  `mcp-relay://SERVER/raw/TEMPLATE`.
-- Server errors keep their JSON-RPC code. Messages are cleaned and capped at 512 characters.
-- A server that crashes reconnects on the next request. Calls are never retried automatically.
-- Default limits: 32 concurrent operations, 60 seconds per operation, 1 MiB per request, and 64
-  servers.
+  `mcp-relay://SERVER/raw/TEMPLATE`. Resource links and embedded resources are rewritten; URIs
+  inside tool `structuredContent` are opaque JSON and stay unchanged.
+- Server errors keep their JSON-RPC code (`RESOURCE_NOT_FOUND` maps to `INVALID_PARAMS` for
+  `2026-07-28` clients). Messages are cleaned and capped at 512 characters.
+- Legacy `elicitation/create` requests are parked in memory and returned as `input_required`. They
+  can only be attributed when one call is in flight on that server (concurrent calls receive
+  `cancel`), stop forwarding progress after the first park, and expire on restart or after the
+  operation timeout. Legacy `-32042` URL elicitation errors map statelessly when the client
+  declares `elicitation.url`.
+- Servers that speak only the `2024-11-05` HTTP+SSE transport are not supported directly; wrap them
+  as a stdio server (for example `npx mcp-remote`).
+- A server that crashes reconnects on the next request (25 s connect timeout). Calls are never
+  retried automatically.
+- Default limits: 32 concurrent operations, 32 parked legacy elicitations, 60 seconds per
+  operation, 1 MiB per request, and 64 servers.
 
 </details>
 

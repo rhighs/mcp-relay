@@ -23,6 +23,12 @@ mod gateway;
 #[path = "acceptance/protocol.rs"]
 mod protocol;
 
+#[path = "acceptance/legacy.rs"]
+mod legacy;
+
+#[path = "acceptance/legacy_edges.rs"]
+mod legacy_edges;
+
 #[path = "acceptance/run.rs"]
 mod run;
 
@@ -63,7 +69,7 @@ async fn aggregates_real_http_and_stdio_with_colliding_names_and_pagination() {
     let tools = client.list_all_tools().await.unwrap();
     assert_eq!(
         tools.len(),
-        12,
+        16,
         "both paginated upstreams must be fully enumerated"
     );
     for name in [
@@ -122,7 +128,7 @@ async fn aggregates_real_http_and_stdio_with_colliding_names_and_pagination() {
     let client = relay.client().await;
     assert_eq!(
         client.list_all_tools().await.unwrap().len(),
-        12,
+        16,
         "restart must preserve server config and vault access"
     );
     client.cancel().await.unwrap();
