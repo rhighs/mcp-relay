@@ -3,4 +3,4 @@ line_length = 100
 code_blocks = false
 
 [MD033]
-allowed-elements = ["h1", "p", "b", "br", "a", "img", "sub", "details", "summary"]
+allowed-elements = ["details", "summary"]
