@@ -138,7 +138,25 @@ pub(crate) fn powershell_comments(path: &Path, text: &str) -> Result<(), String>
     Ok(())
 }
 
-fn scan(relative_path: &str, text: &str) -> bool {
+pub(crate) fn shell_script_comments(relative_path: &Path, text: &str) -> Result<(), String> {
+    if !scan(relative_path, text) {
+        return Err(format!(
+            "GEN-CS-001: {} contains a banned shell comment",
+            relative_path.display()
+        ));
+    }
+
+    if scan(relative_path, &format!("{text}\n# note\n")) {
+        return Err(format!(
+            "GEN-EP-007: {} is not scanned by .ast-grep/sgconfig.yml languageGlobs.bash",
+            relative_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn scan(relative_path: impl AsRef<Path>, text: &str) -> bool {
     let dir = tempfile::tempdir().expect("scratch directory is created");
     let root = dir.path();
     std::fs::create_dir_all(root.join(".ast-grep/rules")).expect("rule directory is created");
@@ -245,12 +263,21 @@ fn comment_ban_enforces_rust_yaml_and_bash_rules() {
         );
     }
 
-    for path in ["install.sh", "scripts/check", "scripts/container-check"] {
-        let text = std::fs::read_to_string(path).expect("shell script is readable");
-        assert!(scan(path, &text), "{path} should pass the comment ban");
-        assert!(
-            !scan(path, &format!("{text}# note\n")),
-            "{path} comments must fail the comment ban"
-        );
+    let sample_sh = Path::new("sample.sh");
+    assert!(shell_script_comments(sample_sh, "#!/bin/sh\necho \"#value\"\n").is_ok());
+
+    for bad in [
+        "#!/bin/sh\n# note\necho ok\n",
+        "#!/bin/sh\necho ok # trailing\n",
+    ] {
+        let error = shell_script_comments(sample_sh, bad).unwrap_err();
+        assert!(error.contains("GEN-CS-001"), "{error}");
+        assert!(error.contains("sample.sh"), "{error}");
     }
+
+    let unlisted = Path::new("scripts/unlisted");
+    let error = shell_script_comments(unlisted, "#!/usr/bin/env bash\necho ok\n").unwrap_err();
+    assert!(error.contains("GEN-EP-007"), "{error}");
+    assert!(error.contains("scripts/unlisted"), "{error}");
+    assert!(error.contains(".ast-grep/sgconfig.yml"), "{error}");
 }

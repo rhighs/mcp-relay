@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::comments::{powershell_comments, toml_comments};
+use super::comments::{powershell_comments, shell_script_comments, toml_comments};
 
 const MODULE_LINES: usize = 400;
 
@@ -134,7 +134,7 @@ fn gate(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn discover(root: &Path, extension: &str) -> Vec<PathBuf> {
+fn walk_files(root: &Path, include: &impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut result = Vec::new();
 
     for entry in std::fs::read_dir(root).expect("repository directory is readable") {
@@ -147,14 +147,32 @@ fn discover(root: &Path, extension: &str) -> Vec<PathBuf> {
             {
                 continue;
             }
-            result.extend(discover(&path, extension));
-        } else if path.extension().is_some_and(|ext| ext == extension) {
+            result.extend(walk_files(&path, include));
+        } else if include(&path) {
             result.push(path);
         }
     }
 
     result.sort();
     result
+}
+
+fn discover(root: &Path, extension: &str) -> Vec<PathBuf> {
+    walk_files(root, &|path| {
+        path.extension().is_some_and(|ext| ext == extension)
+    })
+}
+
+fn discover_shell_scripts(root: &Path) -> Vec<PathBuf> {
+    let mut scripts = discover(root, "sh");
+    let scripts_dir = root.join("scripts");
+    if scripts_dir.is_dir() {
+        scripts.extend(walk_files(&scripts_dir, &|_| true));
+    }
+
+    scripts.sort();
+    scripts.dedup();
+    scripts
 }
 
 #[test]
@@ -202,6 +220,19 @@ fn repository_invariants_are_present_and_valid() {
     for path in ps1_files {
         let text = std::fs::read_to_string(&path).expect("PowerShell file is readable");
         if let Err(error) = powershell_comments(&path, &text) {
+            panic!("{error}");
+        }
+    }
+
+    let shell_scripts = discover_shell_scripts(root);
+    assert!(
+        !shell_scripts.is_empty(),
+        "the shell script guard must not silently inspect nothing"
+    );
+    for path in shell_scripts {
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let text = std::fs::read_to_string(&path).expect("shell script is readable");
+        if let Err(error) = shell_script_comments(relative, &text) {
             panic!("{error}");
         }
     }
@@ -350,6 +381,40 @@ fn tree_discovery_prunes_build_and_vcs_directories() {
     assert_eq!(discover(root, "rs"), vec![root.join("src/lib.rs")]);
     assert_eq!(discover(root, "toml"), vec![root.join("nested/cfg.toml")]);
     assert_eq!(discover(root, "ps1"), vec![root.join("scripts/run.ps1")]);
+}
+
+#[test]
+fn shell_script_discovery_includes_scripts_and_sh_files() {
+    let dir = tempfile::tempdir().expect("scratch directory is created");
+    let root = dir.path();
+
+    for file in [
+        "install.sh",
+        "nested/deploy.sh",
+        "scripts/check",
+        "scripts/release",
+        "scripts/nested/helper.sh",
+        "src/lib.rs",
+        "target/gen.sh",
+        ".git/hook.sh",
+        ".rumdl_cache/cache.sh",
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().expect("fixture path has parent"))
+            .expect("fixture directory is created");
+        std::fs::write(&path, "").expect("fixture file is written");
+    }
+
+    assert_eq!(
+        discover_shell_scripts(root),
+        vec![
+            root.join("install.sh"),
+            root.join("nested/deploy.sh"),
+            root.join("scripts/check"),
+            root.join("scripts/nested/helper.sh"),
+            root.join("scripts/release"),
+        ]
+    );
 }
 
 #[test]
