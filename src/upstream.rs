@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rmcp::model::{
-    ClientCapabilities, ClientConfig, ElicitationCapability, FormElicitationCapability,
+    ClientCapabilities, ClientConfig, ElicitationCapability, ErrorCode, FormElicitationCapability,
     Implementation, ProtocolVersion, UrlElicitationCapability,
 };
 use rmcp::service::{ClientInitializeError, Peer, RoleClient, RunningService};
@@ -19,6 +19,8 @@ use crate::progress::{Inbox, Progress, UpstreamClient};
 use crate::storage::Credentials;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(not(windows))]
 const RUNTIME_ENV: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG"];
@@ -133,8 +135,14 @@ impl Handler for ClientConfig {
 
 impl Handler for UpstreamClient {
     fn for_legacy(mut self) -> Self {
-        self.info = self
-            .info
+        let capabilities = ClientCapabilities::builder()
+            .enable_elicitation_with(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::new())
+                    .with_url(UrlElicitationCapability::new()),
+            )
+            .build();
+        self.info = ClientConfig::new(capabilities, self.info.client_info)
             .with_protocol_version(ProtocolVersion::V_2025_11_25);
         self
     }
@@ -200,6 +208,24 @@ pub(crate) async fn connect<S: Handler>(
     }
 }
 
+fn fallback_to_legacy(error: &ClientInitializeError) -> bool {
+    if error.is_authorization_required() {
+        return false;
+    }
+    match error {
+        ClientInitializeError::NoCompatibleProtocolVersion {
+            server_supported, ..
+        } => server_supported.iter().any(ProtocolVersion::has_initialize),
+        ClientInitializeError::JsonRpcError(error) => {
+            error.code != ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY
+                && error.code != ErrorCode::HEADER_MISMATCH
+        }
+        ClientInitializeError::ConnectionClosed(_)
+        | ClientInitializeError::LegacyFallbackFailed { .. } => true,
+        _ => false,
+    }
+}
+
 async fn serve<S, T, E, A>(
     handler: S,
     mut transport: impl FnMut() -> Result<T>,
@@ -209,19 +235,20 @@ where
     T: IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    match handler
-        .clone()
-        .serve_with_lifecycle(transport()?, lifecycle())
-        .await
+    match tokio::time::timeout(
+        DISCOVER_TIMEOUT,
+        handler
+            .clone()
+            .serve_with_lifecycle(transport()?, lifecycle()),
+    )
+    .await
     {
-        Ok(running) => Ok(running),
-        Err(ClientInitializeError::NoCompatibleProtocolVersion {
-            server_supported, ..
-        }) if server_supported.iter().any(ProtocolVersion::has_initialize) => Ok(handler
+        Ok(Ok(running)) => Ok(running),
+        Ok(Err(error)) if !fallback_to_legacy(&error) => Err(error.into()),
+        Err(_) | Ok(Err(_)) => Ok(handler
             .for_legacy()
             .serve_with_lifecycle(transport()?, ClientLifecycleMode::Initialize)
             .await?),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -263,22 +290,36 @@ fn resolve(
     path: Option<&std::ffi::OsStr>,
     pathext: Option<&std::ffi::OsStr>,
 ) -> std::path::PathBuf {
-    let exts: Vec<String> = if std::path::Path::new(command).extension().is_some() {
-        vec![String::new()]
-    } else {
-        pathext
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
-            .filter(|ext| !ext.is_empty())
-            .map(str::to_owned)
-            .collect()
+    let pathext: Vec<String> = pathext
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .filter(|ext| !ext.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let exts: Vec<String> = match std::path::Path::new(command)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some(ext)
+            if pathext
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(&format!(".{ext}"))) =>
+        {
+            vec![String::new()]
+        }
+        Some(_) => std::iter::once(String::new()).chain(pathext).collect(),
+        None => pathext,
     };
     let dirs: Vec<std::path::PathBuf> = if command.contains(['\\', '/']) {
         vec![std::path::PathBuf::new()]
     } else {
-        path.map(|path| std::env::split_paths(path).collect())
-            .unwrap_or_default()
+        path.map(|path| {
+            std::env::split_paths(path)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
     };
     dirs.iter()
         .flat_map(|dir| {
@@ -292,57 +333,19 @@ fn resolve(
 pub(crate) type Connections = std::collections::BTreeMap<String, Arc<Connection>>;
 
 pub(crate) fn client_config() -> ClientConfig {
-    let capabilities = ClientCapabilities::builder()
-        .enable_elicitation_with(
-            ElicitationCapability::new()
-                .with_form(FormElicitationCapability::new())
-                .with_url(UrlElicitationCapability::new()),
-        )
-        .build();
     ClientConfig::new(
-        capabilities,
+        ClientCapabilities::default(),
         Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
     )
     .with_protocol_version(ProtocolVersion::V_2026_07_28)
 }
 
 pub(crate) fn lifecycle() -> ClientLifecycleMode {
-    ClientLifecycleMode::Auto {
-        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(rmcp::model::ProtocolVersion::V_2025_11_25),
+    ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
     }
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_walks_path_in_pathext_order() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("tool.cmd"), b"").unwrap();
-        std::fs::write(dir.path().join("tool.exe"), b"").unwrap();
-        let path = std::env::join_paths([dir.path()]).unwrap();
-        assert_eq!(
-            resolve("tool", Some(&path), Some(".EXE;.CMD".as_ref())),
-            dir.path().join("tool.EXE")
-        );
-        assert_eq!(
-            resolve("tool", Some(&path), Some(".CMD;.EXE".as_ref())),
-            dir.path().join("tool.CMD")
-        );
-        assert_eq!(
-            resolve("tool.cmd", Some(&path), None),
-            dir.path().join("tool.cmd")
-        );
-        let direct = dir.path().join("tool");
-        assert_eq!(
-            resolve(direct.to_str().unwrap(), None, None),
-            direct.with_extension("EXE")
-        );
-        assert_eq!(
-            resolve("missing", Some(&path), None),
-            std::path::PathBuf::from("missing")
-        );
-    }
-}
+#[cfg(test)]
+#[path = "upstream_tests.rs"]
+mod tests;

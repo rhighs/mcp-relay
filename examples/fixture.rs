@@ -36,6 +36,40 @@ async fn main() -> anyhow::Result<()> {
     {
         tokio::time::sleep(std::time::Duration::from_millis(delay?)).await;
     }
+    if args
+        .iter()
+        .any(|arg| arg == "--strict-initialize" || arg == "--strict-initialize-error")
+    {
+        let reply_error = args.iter().any(|arg| arg == "--strict-initialize-error");
+        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut first = String::new();
+        if tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut first).await? == 0 {
+            return Ok(());
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&first)?;
+        if parsed.get("method").and_then(serde_json::Value::as_str) != Some("initialize") {
+            if reply_error {
+                let id = parsed.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let message = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32600, "message": "initialize must be the first request"}
+                });
+                let mut out = std::io::stdout().lock();
+                std::io::Write::write_all(&mut out, format!("{message}\n").as_bytes())?;
+                std::io::Write::flush(&mut out)?;
+            }
+            std::process::exit(1);
+        }
+        let _ = fixture::MAX_PROTOCOL.set(rmcp::model::ProtocolVersion::V_2025_11_25);
+        let rest = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(first.into_bytes()), stdin);
+        fixture::Fixture
+            .serve((rest, tokio::io::stdout()))
+            .await?
+            .waiting()
+            .await?;
+        return Ok(());
+    }
     fixture::Fixture
         .serve(rmcp::transport::stdio())
         .await?
