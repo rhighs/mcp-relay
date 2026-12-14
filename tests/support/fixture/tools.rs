@@ -214,13 +214,6 @@ pub(super) fn echo(
 ) -> Result<CallToolResponse, ErrorData> {
     let arguments = request.arguments.as_ref();
 
-    if argument(arguments, "protocol_error").is_some() {
-        return Err(ErrorData::internal_error(
-            "provider-echo-secret-must-not-be-logged",
-            None,
-        ));
-    }
-
     if argument(arguments, "invalid").is_some() {
         return Err(ErrorData::invalid_params(
             format!("{INVALID_MESSAGE}{}", "x".repeat(1024)),

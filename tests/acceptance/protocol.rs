@@ -306,3 +306,52 @@ async fn modern_upstreams_see_only_mirrored_capabilities() {
     );
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn negotiates_legacy_clients_and_rejects_oversize_requests() {
+    let mut relay = Relay::new().await;
+    relay.start().await;
+
+    let http = reqwest::Client::new();
+    let response = http
+        .post(&relay.endpoint)
+        .bearer_auth(&relay.token)
+        .header("accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "legacy-acceptance", "version": "1"}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
+
+    let response = http
+        .post(&relay.endpoint)
+        .bearer_auth(&relay.token)
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body("x".repeat(1024 * 1024 + 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        413,
+        "SDK transport must enforce the body-size limit"
+    );
+
+    let client = relay.client().await;
+    assert_eq!(
+        client.peer_info().unwrap().protocol_version.as_str(),
+        "2026-07-28"
+    );
+    client.cancel().await.unwrap();
+}
