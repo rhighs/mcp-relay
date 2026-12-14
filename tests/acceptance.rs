@@ -33,11 +33,8 @@ mod oauth;
 #[path = "acceptance/protocol.rs"]
 mod protocol;
 
-#[path = "acceptance/run.rs"]
+#[path = "acceptance/run/mod.rs"]
 mod run;
-
-#[path = "acceptance/run_edges.rs"]
-mod run_edges;
 
 #[cfg(unix)]
 #[path = "acceptance/service.rs"]
