@@ -56,7 +56,7 @@ With Docker, using separate volumes for the key and the data:
 docker build -t mcp-relay:local .
 docker compose run --rm init
 docker compose up -d
-docker compose exec relay status
+docker compose exec relay mcp-relay status
 ```
 
 The container runs as an unprivileged user on a read-only filesystem and publishes the port on
