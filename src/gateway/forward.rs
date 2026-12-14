@@ -6,13 +6,15 @@ use rmcp::model::{
     CallToolResponse, CallToolResult, CancelledNotificationParam, ClientCapabilities,
     ClientRequest, ContentBlock, GetPromptResponse, InputRequest, InputRequiredResult, MetaObject,
     ProgressNotificationParam, ProgressToken, ProtocolVersion, ReadResourceResponse, RequestId,
-    RequestMetaObject, ResourceContents, ServerResult,
+    RequestMetaObject, ResourceContents, ResultType, ServerResult,
 };
 use rmcp::service::{Peer, PeerRequestOptions, RequestContext, RoleClient, RoleServer};
 
 use super::failure::Relay;
+use super::legacy::{Key, Parked, send_legacy};
 use crate::naming::resource_uri;
-use crate::progress::{Progress, Subscription};
+use crate::progress::{Progress, Subscription, supports_elicitation};
+use crate::upstream::Connection;
 
 const LIFECYCLE_PREFIX: &str = "io.modelcontextprotocol/";
 
@@ -22,21 +24,31 @@ const PROGRESS_TOKEN: &str = "progressToken";
 
 pub(crate) async fn send(
     peer: &Peer<RoleClient>,
-    progress: &Progress,
+    connection: &Connection,
+    parked: &Parked,
+    key: Option<Key>,
     context: &RequestContext<RoleServer>,
     request: ClientRequest,
 ) -> Result<ServerResult> {
-    let mut meta = forwarded_meta(&context.meta);
-    if let Some(capabilities) = mirrored(&context.meta).filter(|_| modern(peer)) {
-        meta.set_client_capabilities(capabilities);
+    if !modern(peer) {
+        return send_legacy(peer, connection, parked, key, context, request).await;
     }
+    let mut meta = forwarded_meta(&context.meta);
+    meta.set_client_capabilities(mirrored(&context.meta).unwrap_or_default());
+    send_direct(peer, connection.progress(), context, meta, request).await
+}
+
+pub(super) async fn send_direct(
+    peer: &Peer<RoleClient>,
+    progress: &Progress,
+    context: &RequestContext<RoleServer>,
+    meta: RequestMetaObject,
+    request: ClientRequest,
+) -> Result<ServerResult> {
     let handle = peer
         .send_request_with_option(request, PeerRequestOptions::no_options().with_meta(meta))
         .await?;
-    let mut abandon = Abandon {
-        peer: peer.clone(),
-        id: Some(handle.id.clone()),
-    };
+    let mut abandon = Abandon::new(peer.clone(), handle.id.clone());
     let subscription = context
         .meta
         .get_progress_token()
@@ -46,7 +58,7 @@ pub(crate) async fn send(
         None => response.await,
         Some((token, mut subscription)) => pump(context, token, &mut subscription, response).await,
     };
-    abandon.id = None;
+    abandon.disarm();
     Ok(result?)
 }
 
@@ -75,7 +87,7 @@ async fn pump(
     }
 }
 
-fn advances(last: &mut Option<f64>, progress: f64) -> bool {
+pub(super) fn advances(last: &mut Option<f64>, progress: f64) -> bool {
     if last.is_some_and(|last| progress <= last) {
         return false;
     }
@@ -83,9 +95,19 @@ fn advances(last: &mut Option<f64>, progress: f64) -> bool {
     true
 }
 
-struct Abandon {
+pub(super) struct Abandon {
     peer: Peer<RoleClient>,
     id: Option<RequestId>,
+}
+
+impl Abandon {
+    pub(super) fn new(peer: Peer<RoleClient>, id: RequestId) -> Self {
+        Self { peer, id: Some(id) }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.id = None;
+    }
 }
 
 impl Drop for Abandon {
@@ -112,7 +134,7 @@ fn modern(peer: &Peer<RoleClient>) -> bool {
     })
 }
 
-fn forwarded_meta(meta: &RequestMetaObject) -> RequestMetaObject {
+pub(super) fn forwarded_meta(meta: &RequestMetaObject) -> RequestMetaObject {
     let kept = meta
         .iter()
         .filter(|(key, _)| {
@@ -150,7 +172,10 @@ fn input_required(
         .flatten()
         .all(|(_, request)| match request {
             InputRequest::CreateMessage(_) => capabilities.sampling.is_some(),
-            InputRequest::Elicitation(_) => capabilities.elicitation.is_some(),
+            InputRequest::Elicitation(elicit) => capabilities
+                .elicitation
+                .as_ref()
+                .is_some_and(|capability| supports_elicitation(capability, &elicit.params)),
             InputRequest::ListRoots(_) => capabilities.roots.is_some(),
             _ => false,
         });
@@ -160,7 +185,7 @@ fn input_required(
     Ok(result)
 }
 
-fn unsupported() -> anyhow::Error {
+pub(super) fn unsupported() -> anyhow::Error {
     anyhow::Error::new(
         Relay::Unsupported.error("upstream needs input or a task this client did not declare"),
     )
@@ -173,6 +198,7 @@ pub(crate) fn tool(
 ) -> Result<CallToolResponse> {
     match result {
         ServerResult::CallToolResult(mut result) => {
+            result.result_type.get_or_insert(ResultType::COMPLETE);
             result
                 .content
                 .iter_mut()
@@ -197,6 +223,7 @@ pub(crate) fn prompt(
 ) -> Result<GetPromptResponse> {
     match result {
         ServerResult::GetPromptResult(mut result) => {
+            result.result_type.get_or_insert(ResultType::COMPLETE);
             for message in &mut result.messages {
                 rewrite_block(&mut message.content, upstream);
             }
@@ -216,6 +243,7 @@ pub(crate) fn resource(
 ) -> Result<ReadResourceResponse> {
     match result {
         ServerResult::ReadResourceResult(mut result) => {
+            result.result_type.get_or_insert(ResultType::COMPLETE);
             for contents in &mut result.contents {
                 rewrite_contents(contents, upstream);
             }

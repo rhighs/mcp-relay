@@ -5,7 +5,7 @@ use crate::naming::resource_uri;
 
 const MAX_MESSAGE: usize = 512;
 
-const URL_ELICITATION_REQUIRED: ErrorCode = ErrorCode(-32042);
+pub(super) const URL_ELICITATION_REQUIRED: ErrorCode = ErrorCode(-32042);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Relay {
@@ -15,6 +15,7 @@ pub(crate) enum Relay {
     Unavailable,
     Unsupported,
     UnknownUpstream,
+    Expired,
 }
 
 impl Relay {
@@ -26,13 +27,14 @@ impl Relay {
             Relay::Unavailable => "unavailable",
             Relay::Unsupported => "unsupported",
             Relay::UnknownUpstream => "unknown_upstream",
+            Relay::Expired => "expired",
         }
     }
 
     pub(crate) fn error(self, message: &'static str) -> ErrorData {
         let data = Some(serde_json::json!({ "relay": self.tag() }));
         match self {
-            Relay::UnknownUpstream => ErrorData::invalid_params(message, data),
+            Relay::UnknownUpstream | Relay::Expired => ErrorData::invalid_params(message, data),
             _ => ErrorData::internal_error(message, data),
         }
     }
@@ -168,6 +170,9 @@ mod tests {
         let unknown = Relay::UnknownUpstream.error("unknown upstream");
         assert_eq!(unknown.code, ErrorCode::INVALID_PARAMS);
         assert_eq!(tag(unknown), "unknown_upstream");
+        let expired = Relay::Expired.error("input request expired; call again");
+        assert_eq!(expired.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(tag(expired), "expired");
         for (relay, expected) in [
             (Relay::Busy, "busy"),
             (Relay::Cancelled, "cancelled"),

@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rmcp::model::{ClientConfig, ProtocolVersion};
+use rmcp::model::{
+    ClientCapabilities, ClientConfig, ElicitationCapability, FormElicitationCapability,
+    Implementation, ProtocolVersion, UrlElicitationCapability,
+};
 use rmcp::service::{ClientInitializeError, Peer, RoleClient, RunningService};
 use rmcp::transport::auth::{AuthClient, AuthorizationManager};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -12,7 +15,7 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use tokio::sync::Mutex;
 
 use crate::config::{Auth, Upstream};
-use crate::progress::{Progress, UpstreamClient};
+use crate::progress::{Inbox, Progress, UpstreamClient};
 use crate::storage::Credentials;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -43,6 +46,7 @@ type Running = RunningService<RoleClient, UpstreamClient>;
 pub(crate) struct Connection {
     config: Upstream,
     progress: Progress,
+    inbox: Inbox,
     running: Mutex<Option<Running>>,
 }
 
@@ -51,12 +55,17 @@ impl Connection {
         Self {
             config,
             progress: Progress::default(),
+            inbox: Inbox::default(),
             running: Mutex::new(None),
         }
     }
 
     pub(crate) fn progress(&self) -> &Progress {
         &self.progress
+    }
+
+    pub(crate) fn inbox(&self) -> &Inbox {
+        &self.inbox
     }
 
     pub(crate) async fn peer(
@@ -86,6 +95,7 @@ impl Connection {
         let handler = UpstreamClient {
             info: client_config(),
             progress: self.progress.clone(),
+            inbox: self.inbox.clone(),
         };
         let client =
             tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.config, vault, name, handler))
@@ -282,9 +292,16 @@ fn resolve(
 pub(crate) type Connections = std::collections::BTreeMap<String, Arc<Connection>>;
 
 pub(crate) fn client_config() -> ClientConfig {
+    let capabilities = ClientCapabilities::builder()
+        .enable_elicitation_with(
+            ElicitationCapability::new()
+                .with_form(FormElicitationCapability::new())
+                .with_url(UrlElicitationCapability::new()),
+        )
+        .build();
     ClientConfig::new(
-        rmcp::model::ClientCapabilities::default(),
-        rmcp::model::Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
+        capabilities,
+        Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
     )
     .with_protocol_version(ProtocolVersion::V_2026_07_28)
 }

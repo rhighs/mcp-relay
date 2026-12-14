@@ -1,6 +1,7 @@
 mod aggregate;
 mod failure;
 mod forward;
+mod legacy;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -8,19 +9,19 @@ use std::time::Duration;
 
 use anyhow::Result;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CallToolResponse, CompleteRequest,
+    CallToolRequest, CallToolRequestParams, CallToolResponse, ClientRequest, CompleteRequest,
     CompleteRequestParams, CompleteResult, GetPromptRequest, GetPromptRequestParams,
     GetPromptResponse, Implementation, ListPromptsResult, ListResourceTemplatesResult,
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequest,
-    ReadResourceRequestParams, ReadResourceResponse, Reference, ServerCapabilities, ServerConfig,
-    ServerResult,
+    ReadResourceRequestParams, ReadResourceResponse, Reference, RequestMetaObject, ResultType,
+    ServerCapabilities, ServerConfig, ServerResult,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceError};
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
-use crate::naming::{parse_resource, split_name};
+use crate::naming::{parse_resource, resource_uri, split_name};
 use crate::upstream::{Connection, Connections};
 use aggregate::Item;
 use failure::Relay;
@@ -32,6 +33,7 @@ pub(crate) struct Gateway {
     vault: crate::vault::Vault,
     connections: Arc<Connections>,
     permits: Arc<Semaphore>,
+    parked: legacy::Parked,
     timeout: Duration,
 }
 
@@ -42,11 +44,13 @@ impl Gateway {
             .iter()
             .map(|(name, upstream)| (name.clone(), Arc::new(Connection::new(upstream.clone()))))
             .collect();
+        let timeout = Duration::from_secs(config.timeout_seconds);
         Self {
             vault,
             connections: Arc::new(connections),
             permits: Arc::new(Semaphore::new(config.concurrency)),
-            timeout: Duration::from_secs(config.timeout_seconds),
+            parked: legacy::Parked::new(config.concurrency, timeout),
+            timeout,
         }
     }
 
@@ -109,7 +113,39 @@ impl Gateway {
         Ok((name, connection, item.to_owned()))
     }
 
+    async fn mrtr<T>(
+        &self,
+        context: &RequestContext<RoleServer>,
+        name: &str,
+        connection: &Arc<Connection>,
+        key: legacy::Key,
+        request: ClientRequest,
+        map: fn(ServerResult, &RequestMetaObject, &str) -> Result<T>,
+    ) -> Result<T, ErrorData> {
+        if let Some((state, responses)) = legacy::relay_resume(&request) {
+            return self
+                .admit(context, async {
+                    let result = self
+                        .parked
+                        .resume(&state, key, responses, &context.meta)
+                        .await
+                        .map_err(|error| failure::classify(&error, name))?;
+                    map(result, &context.meta, name)
+                        .map_err(|error| failure::classify(&error, name))
+                })
+                .await;
+        }
+        self.bounded(context, name, async {
+            let peer = connection.peer(&self.vault, name).await?;
+            let result =
+                forward::send(&peer, connection, &self.parked, Some(key), context, request).await?;
+            map(result, &context.meta, name)
+        })
+        .await
+    }
+
     pub(crate) async fn close(&self) {
+        self.parked.clear();
         let mut closing = tokio::task::JoinSet::new();
         for connection in self.connections.values() {
             let connection = Arc::clone(connection);
@@ -150,14 +186,17 @@ impl ServerHandler for Gateway {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let key = legacy::Key::Tool(request.name.to_string());
         let (name, connection, original) = self.route(&request.name)?;
         request.name = original.into();
-        self.bounded(&context, name, async {
-            let peer = connection.peer(&self.vault, name).await?;
-            let request = CallToolRequest::new(request).into();
-            let result = forward::send(&peer, connection.progress(), &context, request).await?;
-            forward::tool(result, &context.meta, name)
-        })
+        self.mrtr(
+            &context,
+            name,
+            connection,
+            key,
+            CallToolRequest::new(request).into(),
+            forward::tool,
+        )
         .await
     }
 
@@ -177,14 +216,17 @@ impl ServerHandler for Gateway {
         mut request: GetPromptRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
+        let key = legacy::Key::Prompt(request.name.clone());
         let (name, connection, original) = self.route(&request.name)?;
         request.name = original;
-        self.bounded(&context, name, async {
-            let peer = connection.peer(&self.vault, name).await?;
-            let request = GetPromptRequest::new(request).into();
-            let result = forward::send(&peer, connection.progress(), &context, request).await?;
-            forward::prompt(result, &context.meta, name)
-        })
+        self.mrtr(
+            &context,
+            name,
+            connection,
+            key,
+            GetPromptRequest::new(request).into(),
+            forward::prompt,
+        )
         .await
     }
 
@@ -217,13 +259,16 @@ impl ServerHandler for Gateway {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let (upstream, original) = parse_resource(&request.uri)?;
         let (name, connection) = self.upstream(&upstream)?;
+        let key = legacy::Key::Resource(resource_uri(name, &original));
         request.uri = original;
-        self.bounded(&context, name, async {
-            let peer = connection.peer(&self.vault, name).await?;
-            let request = ReadResourceRequest::new(request).into();
-            let result = forward::send(&peer, connection.progress(), &context, request).await?;
-            forward::resource(result, &context.meta, name)
-        })
+        self.mrtr(
+            &context,
+            name,
+            connection,
+            key,
+            ReadResourceRequest::new(request).into(),
+            forward::resource,
+        )
         .await
     }
 
@@ -254,8 +299,11 @@ impl ServerHandler for Gateway {
                 return Ok(CompleteResult::default());
             }
             let request = CompleteRequest::new(request).into();
-            match forward::send(&peer, connection.progress(), &context, request).await? {
-                ServerResult::CompleteResult(result) => Ok(result),
+            match forward::send(&peer, connection, &self.parked, None, &context, request).await? {
+                ServerResult::CompleteResult(mut result) => {
+                    result.result_type.get_or_insert(ResultType::COMPLETE);
+                    Ok(result)
+                }
                 _ => Err(ServiceError::UnexpectedResponse.into()),
             }
         })
