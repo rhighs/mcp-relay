@@ -14,6 +14,21 @@ async fn main() -> anyhow::Result<()> {
         std::io::Write::write_all(&mut file, format!("{}\n", args[1..].join(" ")).as_bytes())?;
         return Ok(());
     }
+    if let Some(version) = args
+        .windows(2)
+        .find(|pair| pair[0] == "--max-protocol")
+        .map(|pair| pair[1].as_str())
+    {
+        let parsed = match version {
+            "2024-11-05" => rmcp::model::ProtocolVersion::V_2024_11_05,
+            "2025-03-26" => rmcp::model::ProtocolVersion::V_2025_03_26,
+            "2025-06-18" => rmcp::model::ProtocolVersion::V_2025_06_18,
+            "2025-11-25" => rmcp::model::ProtocolVersion::V_2025_11_25,
+            "2026-07-28" => rmcp::model::ProtocolVersion::V_2026_07_28,
+            other => anyhow::bail!("unknown protocol version {other}"),
+        };
+        let _ = fixture::MAX_PROTOCOL.set(parsed);
+    }
     if let Some(delay) = args
         .windows(2)
         .find(|pair| pair[0] == "--start-delay-ms")

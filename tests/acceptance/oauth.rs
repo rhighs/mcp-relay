@@ -214,7 +214,7 @@ async fn oauth_pkce_rejects_wrong_state_persists_encrypted_and_refreshes_after_r
     tokio::time::sleep(Duration::from_secs(2)).await;
     relay.start().await;
     let client = relay.client().await;
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 6);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
     assert!(
         provider.refreshes.load(Ordering::SeqCst) >= 1,
         "expired credentials must refresh from the encrypted vault"
@@ -225,7 +225,7 @@ async fn oauth_pkce_rejects_wrong_state_persists_encrypted_and_refreshes_after_r
     let client = relay.client().await;
     assert_eq!(
         client.list_all_tools().await.unwrap().len(),
-        6,
+        8,
         "refreshed credentials must persist across daemon restart"
     );
     client.cancel().await.unwrap();

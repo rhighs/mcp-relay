@@ -106,7 +106,7 @@ async fn unavailable_upstreams_do_not_hide_healthy_catalogues() {
     ]);
     relay.start().await;
     let client = relay.client().await;
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 6);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
     assert_eq!(client.list_all_prompts().await.unwrap().len(), 1);
     assert_eq!(client.list_all_resources().await.unwrap().len(), 1);
     assert!(

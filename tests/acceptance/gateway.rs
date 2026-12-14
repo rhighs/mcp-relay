@@ -96,8 +96,10 @@ async fn catalogues_fan_out_concurrently_past_hanging_upstreams_and_oversized_na
             "stdio__ask",
             "stdio__echo",
             "stdio__failure",
+            "stdio__legacy-ask",
             "stdio__link",
             "stdio__progress",
+            "stdio__rich",
             "stdio__slow"
         ],
         "the over-long tool is skipped and the hanging upstreams are omitted"
@@ -125,7 +127,7 @@ async fn list_requests_scope_to_one_upstream_and_report_its_failure() {
         .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
         .await;
     let tools = client.list_tools(scoped("stdio")).await.unwrap().tools;
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 8);
     assert!(tools.iter().all(|tool| tool.name.starts_with("stdio__")));
     let prompts = client.list_prompts(scoped("stdio")).await.unwrap().prompts;
     assert_eq!(prompts.len(), 1);
@@ -136,7 +138,7 @@ async fn list_requests_scope_to_one_upstream_and_report_its_failure() {
     let unknown = rpc_error(client.list_tools(scoped("missing")).await);
     assert_eq!(unknown.code, ErrorCode::INVALID_PARAMS);
     assert_eq!(unknown.data.unwrap()["relay"], "unknown_upstream");
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 6);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
     client.cancel().await.unwrap();
 }
 
@@ -283,7 +285,7 @@ async fn upstreams_slower_to_start_than_the_list_budget_still_connect() {
     assert!(client.list_all_tools().await.unwrap().is_empty());
     let started = Instant::now();
     loop {
-        if client.list_all_tools().await.unwrap().len() == 6 {
+        if client.list_all_tools().await.unwrap().len() == 8 {
             break;
         }
         assert!(
