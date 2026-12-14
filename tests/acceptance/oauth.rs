@@ -233,6 +233,96 @@ async fn oauth_pkce_rejects_wrong_state_persists_encrypted_and_refreshes_after_r
     let _ = server.await;
 }
 
+#[tokio::test]
+async fn oauth_login_rejects_non_http_authorization_endpoint_before_spawning_browser() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let meta_base = base.clone();
+    let res_base = base.clone();
+    let router = axum::Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            axum::routing::get(move || {
+                let base = meta_base.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "issuer": base,
+                        "authorization_endpoint": "file://attacker.example/share/x",
+                        "token_endpoint": format!("{base}/token"),
+                        "registration_endpoint": format!("{base}/register"),
+                        "response_types_supported": ["code"],
+                        "grant_types_supported": ["authorization_code"],
+                        "code_challenge_methods_supported": ["S256"],
+                        "token_endpoint_auth_methods_supported": ["none"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            axum::routing::get(move || {
+                let base = res_base.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [base]
+                    }))
+                }
+            }),
+        )
+        .route("/register", axum::routing::post(registration))
+        .route(
+            "/mcp",
+            axum::routing::post({
+                let base = base.clone();
+                move || {
+                    let base = base.clone();
+                    async move {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            [(
+                                "www-authenticate",
+                                format!(
+                                    "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+                                ),
+                            )],
+                        )
+                    }
+                }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let relay = Relay::new().await;
+    relay.success(&[
+        "add",
+        "evil",
+        "--url",
+        &format!("{base}/mcp"),
+        "--auth",
+        "oauth",
+    ]);
+    let browser_log = relay.directory.path().join("browser.log");
+    let output = tokio::process::Command::from(relay.command())
+        .args(["auth", "login", "evil"])
+        .env("BROWSER", Relay::fixture_path())
+        .env("MCP_RELAY_TEST_LOG", &browser_log)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "file:// authorization URL must fail"
+    );
+    assert!(
+        !browser_log.exists(),
+        "browser must not be spawned for rejected authorization URL"
+    );
+    server.abort();
+    let _ = server.await;
+}
+
 fn browser() -> std::path::PathBuf {
     if cfg!(windows) {
         std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is set"))
