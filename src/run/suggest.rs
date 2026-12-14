@@ -5,6 +5,7 @@ const MAX_DISTANCE: usize = 2;
 fn distance(left: &str, right: &str) -> usize {
     let right: Vec<char> = right.chars().collect();
     let mut previous: Vec<usize> = (0..=right.len()).collect();
+
     for (row, left) in left.chars().enumerate() {
         let mut current = vec![row + 1];
         for (column, right) in right.iter().enumerate() {
@@ -17,6 +18,7 @@ fn distance(left: &str, right: &str) -> usize {
         }
         previous = current;
     }
+
     previous.last().copied().unwrap_or_default()
 }
 
@@ -27,15 +29,21 @@ fn rank(name: &str, candidate: &str) -> Option<usize> {
     if candidate.contains(name) {
         return Some(1);
     }
+
     let distance = distance(name, candidate);
     (distance <= MAX_DISTANCE).then_some(2 + distance)
 }
 
-pub(crate) fn suggest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+pub(super) fn suggest<'a>(
+    name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a str> {
     let mut ranked: Vec<(usize, &str)> = candidates
+        .into_iter()
         .filter_map(|candidate| rank(name, candidate).map(|rank| (rank, candidate)))
         .collect();
     ranked.sort_unstable();
+
     ranked
         .into_iter()
         .take(MAX_SUGGESTIONS)
@@ -50,15 +58,16 @@ mod tests {
     #[test]
     fn suggestions_rank_prefix_then_substring_then_distance() {
         let candidates = ["get_issue", "issue_get", "list_issues", "gist", "echo"];
+
         assert_eq!(
-            suggest("get", candidates.into_iter()),
+            suggest("get", candidates),
             ["get_issue", "issue_get", "gist"]
         );
         assert_eq!(
-            suggest("issue", candidates.into_iter()),
+            suggest("issue", candidates),
             ["issue_get", "get_issue", "list_issues"]
         );
-        assert_eq!(suggest("ecko", candidates.into_iter()), ["echo"]);
-        assert!(suggest("zzzzzz", candidates.into_iter()).is_empty());
+        assert_eq!(suggest("ecko", candidates), ["echo"]);
+        assert!(suggest("zzzzzz", candidates).is_empty());
     }
 }

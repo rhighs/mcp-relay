@@ -1,11 +1,10 @@
 use rmcp::model::{
     CallToolResult, ContentBlock, GetPromptResult, Prompt, ReadResourceResult, Resource,
-    ResourceContents, ResourceTemplate, Tool,
+    ResourceContents, ResourceTemplate, Role, Tool,
 };
 
-use super::ops::prompt_schema;
-use super::schema::signature;
-use super::{Failure, Format};
+use super::exit::{Failure, Format};
+use super::schema::{prompt_schema, signature};
 use crate::naming::parse_resource;
 
 const MAX_SUMMARY: usize = 100;
@@ -22,7 +21,7 @@ fn field(text: &str) -> String {
         .collect()
 }
 
-pub(crate) fn summary(description: Option<&str>) -> String {
+fn summary(description: Option<&str>) -> String {
     let description = description.unwrap_or_default().trim();
     let end = description
         .char_indices()
@@ -37,15 +36,21 @@ pub(crate) fn summary(description: Option<&str>) -> String {
         .map_or(description.len(), |(index, character)| {
             index + usize::from(character == '.')
         });
-    field(
-        &description[..end]
-            .chars()
-            .take(MAX_SUMMARY)
-            .collect::<String>(),
-    )
+
+    description[..end]
+        .chars()
+        .take(MAX_SUMMARY)
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
-pub(crate) fn tools(tools: &[Tool]) -> String {
+pub(super) fn tools(tools: &[Tool]) -> String {
     tools
         .iter()
         .map(|tool| {
@@ -60,7 +65,7 @@ pub(crate) fn tools(tools: &[Tool]) -> String {
         .join("\n")
 }
 
-pub(crate) fn prompts(prompts: &[Prompt]) -> String {
+pub(super) fn prompts(prompts: &[Prompt]) -> String {
     prompts
         .iter()
         .map(|prompt| {
@@ -76,7 +81,7 @@ pub(crate) fn prompts(prompts: &[Prompt]) -> String {
         .join("\n")
 }
 
-pub(crate) fn resources(resources: &[Resource]) -> String {
+pub(super) fn resources(resources: &[Resource]) -> String {
     resources
         .iter()
         .map(|resource| {
@@ -91,7 +96,7 @@ pub(crate) fn resources(resources: &[Resource]) -> String {
         .join("\n")
 }
 
-pub(crate) fn templates(templates: &[ResourceTemplate]) -> String {
+pub(super) fn templates(templates: &[ResourceTemplate]) -> String {
     templates
         .iter()
         .map(|template| {
@@ -106,7 +111,7 @@ pub(crate) fn templates(templates: &[ResourceTemplate]) -> String {
         .join("\n")
 }
 
-pub(crate) fn native(uri: &str) -> String {
+pub(super) fn native(uri: &str) -> String {
     parse_resource(uri).map_or_else(|_| uri.to_owned(), |(_, original)| original)
 }
 
@@ -141,34 +146,36 @@ fn block(block: &ContentBlock) -> String {
     }
 }
 
-pub(crate) fn call(result: &CallToolResult) -> String {
+pub(super) fn call(result: &CallToolResult) -> String {
     let mut lines: Vec<String> = result.content.iter().map(block).collect();
     let has_text = result
         .content
         .iter()
         .any(|block| matches!(block, ContentBlock::Text(_)));
+
     if !has_text && let Some(structured) = &result.structured_content {
         lines.insert(0, structured.to_string());
     }
+
     lines.join("\n")
 }
 
-pub(crate) fn prompt(result: &GetPromptResult) -> String {
+pub(super) fn prompt(result: &GetPromptResult) -> String {
     result
         .messages
         .iter()
         .map(|message| {
-            let role = serde_json::to_value(&message.role)
-                .ok()
-                .and_then(|role| role.as_str().map(str::to_owned))
-                .unwrap_or_default();
+            let role = match message.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+            };
             format!("{role}: {}", block(&message.content))
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-pub(crate) fn read(result: &ReadResourceResult) -> String {
+pub(super) fn read(result: &ReadResourceResult) -> String {
     result
         .contents
         .iter()
@@ -187,8 +194,9 @@ pub(crate) fn read(result: &ReadResourceResult) -> String {
         .join("\n")
 }
 
-pub(crate) fn failure(failure: &Failure, format: Format) -> String {
+pub(super) fn failure(failure: &Failure, format: Format) -> String {
     let kind = failure.exit.kind();
+
     if format == Format::Json {
         return serde_json::json!({"error": {
             "exit": failure.exit.code(),
@@ -198,6 +206,7 @@ pub(crate) fn failure(failure: &Failure, format: Format) -> String {
         }})
         .to_string();
     }
+
     match failure.code {
         Some(code) => format!("error: {kind} ({code}): {}", failure.message),
         None => format!("error: {kind}: {}", failure.message),
@@ -206,8 +215,8 @@ pub(crate) fn failure(failure: &Failure, format: Format) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::exit::{Exit, usage};
     use super::*;
-    use crate::run::{Exit, usage};
 
     #[test]
     fn summaries_keep_the_first_sentence_on_one_capped_line() {
@@ -231,6 +240,7 @@ mod tests {
             "structuredContent": {"ok": true}
         }))
         .unwrap();
+
         assert_eq!(
             call(&result),
             "{\"ok\":true}\n[image image/png 4 bytes]\n[resource file:///a unknown]"
@@ -243,6 +253,7 @@ mod tests {
             "contents": [{"uri": "x://b", "mimeType": "image/png", "blob": "AAAA"}]
         }))
         .unwrap();
+
         assert_eq!(read(&result), "[blob image/png 4 bytes; use --json]");
     }
 
@@ -253,6 +264,7 @@ mod tests {
             failure(&rejected, Format::Text),
             "error: rejected (-32602): bad"
         );
+
         let json: serde_json::Value =
             serde_json::from_str(&failure(&rejected, Format::Json)).unwrap();
         assert_eq!(

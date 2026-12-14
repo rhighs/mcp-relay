@@ -1,19 +1,16 @@
 use rmcp::model::{
-    ArgumentInfo, CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig,
-    CompleteRequestParams, CompleteResult, GetPromptRequestParams, GetPromptResponse,
-    Implementation, JsonObject, PaginatedRequestParams, Prompt, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, Reference, RequestMetaObject, Resource,
-    ResourceTemplate, Tool,
+    ArgumentInfo, CallToolRequestParams, CallToolResponse, ClientConfig, CompleteRequestParams,
+    CompleteResult, GetPromptRequestParams, GetPromptResponse, JsonObject, PaginatedRequestParams,
+    Prompt, ReadResourceRequestParams, ReadResourceResponse, Reference, RequestMetaObject,
+    Resource, ResourceTemplate, Tool,
 };
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientServiceExt, ServiceError};
 
-use super::{Exit, Failure};
-use crate::naming::{parse_resource, prefixed};
-
-const SCOPE: &str = "dev.mcp-relay/upstream";
+use super::exit::{Exit, Failure};
+use crate::naming::{UPSTREAM_SCOPE, parse_resource, prefixed};
 
 const UNREACHABLE: &str = "relay unreachable; run mcp-relay serve or mcp-relay service install";
 
@@ -21,37 +18,37 @@ const LOST: &str = "connection to the relay lost; the call may have taken effect
 
 const RESTART_HINT: &str = "restart the relay after config changes";
 
-pub(crate) type Client = RunningService<RoleClient, ClientConfig>;
+pub(super) type Client = RunningService<RoleClient, ClientConfig>;
 
 fn unreachable() -> Failure {
     Failure::new(Exit::Unreachable, None, UNREACHABLE)
 }
 
-pub(crate) async fn connect(endpoint: String, token: &str) -> Result<Client, Failure> {
+pub(super) async fn connect(endpoint: String, token: &str) -> Result<Client, Failure> {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|_| Failure::new(Exit::Internal, None, "HTTP client unavailable"))?;
+
     let transport = StreamableHttpClientTransport::with_client(
         http,
         StreamableHttpClientTransportConfig::with_uri(endpoint).auth_header(token),
     );
-    ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")),
-    )
-    .with_protocol_version(ProtocolVersion::V_2026_07_28)
-    .serve_with_lifecycle(transport, crate::upstream::lifecycle())
-    .await
-    .map_err(|_| unreachable())
+
+    crate::upstream::client_config()
+        .serve_with_lifecycle(transport, crate::upstream::lifecycle())
+        .await
+        .map_err(|_| unreachable())
 }
 
 fn scoped(server: &str) -> Option<PaginatedRequestParams> {
     let mut meta = RequestMetaObject::new();
-    meta.insert(SCOPE.to_owned(), serde_json::json!(server));
+    meta.insert(UPSTREAM_SCOPE.to_owned(), serde_json::json!(server));
+
     let mut params = PaginatedRequestParams::default();
     params.meta = Some(meta);
+
     Some(params)
 }
 
@@ -66,8 +63,9 @@ fn native(server: &str, uri: &str) -> Option<String> {
         .map(|(_, original)| original)
 }
 
-pub(crate) async fn tools(client: &Client, server: &str) -> Result<Vec<Tool>, Failure> {
+pub(super) async fn tools(client: &Client, server: &str) -> Result<Vec<Tool>, Failure> {
     let tools = client.list_tools(scoped(server)).await.map_err(classify)?;
+
     Ok(tools
         .tools
         .into_iter()
@@ -78,11 +76,12 @@ pub(crate) async fn tools(client: &Client, server: &str) -> Result<Vec<Tool>, Fa
         .collect())
 }
 
-pub(crate) async fn prompts(client: &Client, server: &str) -> Result<Vec<Prompt>, Failure> {
+pub(super) async fn prompts(client: &Client, server: &str) -> Result<Vec<Prompt>, Failure> {
     let prompts = client
         .list_prompts(scoped(server))
         .await
         .map_err(classify)?;
+
     Ok(prompts
         .prompts
         .into_iter()
@@ -93,11 +92,12 @@ pub(crate) async fn prompts(client: &Client, server: &str) -> Result<Vec<Prompt>
         .collect())
 }
 
-pub(crate) async fn resources(client: &Client, server: &str) -> Result<Vec<Resource>, Failure> {
+pub(super) async fn resources(client: &Client, server: &str) -> Result<Vec<Resource>, Failure> {
     let resources = client
         .list_resources(scoped(server))
         .await
         .map_err(classify)?;
+
     Ok(resources
         .resources
         .into_iter()
@@ -108,7 +108,7 @@ pub(crate) async fn resources(client: &Client, server: &str) -> Result<Vec<Resou
         .collect())
 }
 
-pub(crate) async fn templates(
+pub(super) async fn templates(
     client: &Client,
     server: &str,
 ) -> Result<Vec<ResourceTemplate>, Failure> {
@@ -116,6 +116,7 @@ pub(crate) async fn templates(
         .list_resource_templates(scoped(server))
         .await
         .map_err(classify)?;
+
     Ok(templates
         .resource_templates
         .into_iter()
@@ -126,7 +127,7 @@ pub(crate) async fn templates(
         .collect())
 }
 
-pub(crate) async fn call(
+pub(super) async fn call(
     client: &Client,
     server: &str,
     tool: &str,
@@ -136,7 +137,7 @@ pub(crate) async fn call(
     client.call_tool_once(params).await.map_err(classify)
 }
 
-pub(crate) async fn prompt(
+pub(super) async fn prompt(
     client: &Client,
     server: &str,
     name: &str,
@@ -146,14 +147,14 @@ pub(crate) async fn prompt(
     client.get_prompt_once(params).await.map_err(classify)
 }
 
-pub(crate) async fn read(client: &Client, uri: String) -> Result<ReadResourceResponse, Failure> {
+pub(super) async fn read(client: &Client, uri: String) -> Result<ReadResourceResponse, Failure> {
     client
         .read_resource_once(ReadResourceRequestParams::new(uri))
         .await
         .map_err(classify)
 }
 
-pub(crate) async fn complete(
+pub(super) async fn complete(
     client: &Client,
     reference: Reference,
     argument: ArgumentInfo,
@@ -164,7 +165,7 @@ pub(crate) async fn complete(
         .map_err(classify)
 }
 
-pub(crate) fn classify(error: ServiceError) -> Failure {
+fn classify(error: ServiceError) -> Failure {
     match error {
         ServiceError::McpError(error) => {
             let code = Some(error.code.0);
@@ -173,6 +174,7 @@ pub(crate) fn classify(error: ServiceError) -> Failure {
                 .as_ref()
                 .and_then(|data| data.get("relay"))
                 .and_then(serde_json::Value::as_str);
+
             match tag {
                 Some("busy" | "timeout" | "cancelled" | "unavailable") => {
                     Failure::new(Exit::Transient, code, error.message)
@@ -201,18 +203,20 @@ pub(crate) fn classify(error: ServiceError) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rmcp::ErrorData;
     use std::time::Duration;
 
-    fn relay(code: rmcp::model::ErrorCode, tag: Option<&str>) -> ServiceError {
+    use rmcp::ErrorData;
+    use rmcp::model::ErrorCode;
+
+    use super::*;
+
+    fn relay(code: ErrorCode, tag: Option<&str>) -> ServiceError {
         let data = tag.map(|tag| serde_json::json!({"relay": tag}));
         ServiceError::McpError(ErrorData::new(code, "message", data))
     }
 
     #[test]
     fn service_errors_map_to_exit_codes() {
-        use rmcp::model::ErrorCode;
         let table = [
             (
                 relay(ErrorCode::INTERNAL_ERROR, Some("busy")),
@@ -255,6 +259,7 @@ mod tests {
             (ServiceError::Cancelled { reason: None }, Exit::Transient),
             (ServiceError::UnexpectedResponse, Exit::Internal),
         ];
+
         for (error, expected) in table {
             let label = error.to_string();
             assert_eq!(classify(error).exit, expected, "{label}");
@@ -263,10 +268,8 @@ mod tests {
 
     #[test]
     fn unknown_upstream_rejections_carry_the_restart_hint_and_code() {
-        let failure = classify(relay(
-            rmcp::model::ErrorCode::INVALID_PARAMS,
-            Some("unknown_upstream"),
-        ));
+        let failure = classify(relay(ErrorCode::INVALID_PARAMS, Some("unknown_upstream")));
+
         assert_eq!(failure.code, Some(-32602));
         assert!(
             failure
