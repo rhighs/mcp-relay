@@ -68,6 +68,41 @@ jobs:
       - run: scripts/check
       - if: runner.os == 'Windows'
         run: cargo test --locked --test acceptance -- --ignored --exact service::windows_service_install_restart_uninstall
+  windows-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Ensure rustup and clang-cl
+        env:
+          RUSTUP_SHA256: 407e0d72f81d26a01f9d032b8317908cbb2917ba22765474b682b41390792ad9
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-pc-windows-msvc/rustup-init.exe -o rustup-init.exe
+            printf '%s  %s\n' "$RUSTUP_SHA256" rustup-init.exe | sha256sum -c -
+            ./rustup-init.exe -y --default-toolchain none --profile minimal
+            rm rustup-init.exe
+            cygpath -w ~/.cargo/bin >> "$GITHUB_PATH"
+          fi
+          if ! command -v clang-cl >/dev/null; then
+            if [ -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
+              printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+            else
+              winget install --id LLVM.LLVM --exact --silent --accept-package-agreements --accept-source-agreements
+              printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+            fi
+          fi
+      - name: Build and smoke Windows ARM64
+        run: |
+          set -euo pipefail
+          clang-cl --version
+          rustup toolchain install 1.93.1 --profile minimal --target aarch64-pc-windows-msvc
+          cargo build --release --locked --target aarch64-pc-windows-msvc
+          target/aarch64-pc-windows-msvc/release/mcp-relay.exe --version
   container:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -34,14 +34,26 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$RELEASE_TAG" = "v$version"
-      - name: Install rustup on Windows ARM64
+      - name: Install rustup and verify clang-cl on Windows ARM64
         if: matrix.os == 'windows-11-arm'
+        env:
+          RUSTUP_SHA256: 407e0d72f81d26a01f9d032b8317908cbb2917ba22765474b682b41390792ad9
         run: |
+          set -euo pipefail
           if ! command -v rustup >/dev/null; then
-            curl -fsSL https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe -o rustup-init.exe
+            curl -fsSL https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-pc-windows-msvc/rustup-init.exe -o rustup-init.exe
+            printf '%s  %s\n' "$RUSTUP_SHA256" rustup-init.exe | sha256sum -c -
             ./rustup-init.exe -y --default-toolchain none --profile minimal
             rm rustup-init.exe
             cygpath -w ~/.cargo/bin >> "$GITHUB_PATH"
+          fi
+          if ! command -v clang-cl >/dev/null; then
+            if [ -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
+              printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+            else
+              winget install --id LLVM.LLVM --exact --silent --accept-package-agreements --accept-source-agreements
+              printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+            fi
           fi
       - name: Build native
         if: runner.os != 'Linux'
