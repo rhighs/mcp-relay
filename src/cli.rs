@@ -179,7 +179,7 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
         Command::Keygen { out } => crate::vault::keygen(&out).await,
         Command::Service { command } => match command {
             ServiceCommand::Install => crate::service::install(&home, key_file).await,
-            ServiceCommand::Restart => crate::service::restart(&Config::load(&home).await?).await,
+            ServiceCommand::Restart => crate::service::restart(&home).await,
             ServiceCommand::Uninstall => crate::service::uninstall().await,
         },
         Command::Add {

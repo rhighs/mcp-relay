@@ -37,8 +37,7 @@ pub(crate) async fn run(home: &std::path::Path, version: Option<&str>, mode: Mod
     crate::service::copy_binary(&executable, &service)
         .await
         .context("binary updated; background service binary replacement failed")?;
-    let config = crate::config::Config::load(home).await?;
-    crate::service::restart(&config)
+    crate::service::restart(home)
         .await
         .context("binary updated; background service restart failed")?;
     println!("Restarted the background service at {}.", service.display());

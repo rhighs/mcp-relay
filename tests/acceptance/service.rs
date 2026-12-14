@@ -105,3 +105,29 @@ async fn service_uninstall_removes_the_definition_when_the_job_is_not_loaded() {
         assert!(system.log().contains("systemctl --user daemon-reload"));
     }
 }
+
+#[tokio::test]
+async fn service_restart_does_not_require_config_in_default_home() {
+    let system = FakeSystem::new();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mcp-relay"))
+        .env_clear()
+        .env("HOME", system.home())
+        .env("PATH", system.root.path().join("bin"))
+        .env("MCP_RELAY_FAKE_LOG", system.root.path().join("calls.log"))
+        .args(["service", "restart"])
+        .output()
+        .expect("relay binary runs");
+    assert_success(&output);
+    let log = system.log();
+    if cfg!(target_os = "macos") {
+        assert!(
+            log.contains("launchctl kickstart -k gui/501/to.superaligned.mcp-relay"),
+            "{log}"
+        );
+    } else {
+        assert!(
+            log.contains("systemctl --user restart mcp-relay.service"),
+            "{log}"
+        );
+    }
+}

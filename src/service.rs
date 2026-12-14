@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+const HEALTH_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(crate::server::BIND_RETRY.as_secs() + 8);
+
 #[cfg(target_os = "macos")]
 const BOOTSTRAP_RETRY: std::time::Duration =
     std::time::Duration::from_secs(crate::server::SHUTDOWN_DRAIN.as_secs() + 5);
@@ -33,7 +36,7 @@ pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> 
         command("systemctl", &["--user", "enable", "mcp-relay.service"]).await?;
         command("systemctl", &["--user", "restart", "mcp-relay.service"]).await?;
     }
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    tokio::time::timeout(HEALTH_WAIT, async {
         loop {
             if crate::cli::health(&config, &vault).await.is_ok() {
                 break;
@@ -47,11 +50,14 @@ pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> 
     Ok(())
 }
 
-pub(crate) async fn restart(config: &crate::config::Config) -> Result<()> {
+pub(crate) async fn restart(home: &Path) -> Result<()> {
     #[cfg(windows)]
-    crate::schtasks::restart(config.listen).await?;
+    {
+        let config = crate::config::Config::load(home).await?;
+        crate::schtasks::restart(config.listen).await?;
+    }
     #[cfg(not(windows))]
-    let _ = config;
+    let _ = home;
     #[cfg(target_os = "macos")]
     command(
         "launchctl",
@@ -272,6 +278,12 @@ mod tests {
             assert!(content.contains("/tmp/a &amp; b"));
             assert!(content.contains("KeepAlive"));
         }
+    }
+
+    #[test]
+    fn health_wait_outlasts_bind_retry() {
+        assert!(crate::server::BIND_RETRY > crate::server::SHUTDOWN_DRAIN);
+        assert!(HEALTH_WAIT >= crate::server::BIND_RETRY + std::time::Duration::from_secs(5));
     }
 
     #[cfg(target_os = "macos")]
