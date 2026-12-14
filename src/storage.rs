@@ -24,10 +24,12 @@ pub(crate) async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options.open(&temp).await.context("create atomic write")?;
+    let file = options.open(&temp).await.context("create atomic write")?;
     let result = async {
+        let mut file = file;
         file.write_all(bytes).await?;
         file.sync_all().await?;
+        drop(file);
         rename(&temp, path).await?;
         #[cfg(unix)]
         tokio::fs::File::open(parent).await?.sync_all().await?;
@@ -81,14 +83,17 @@ pub(crate) async fn replace_exe(staged: &Path, dst: &Path) -> Result<()> {
     );
     sweep(dir, &prefix).await;
     let old = dir.join(format!("{prefix}{}.exe", random_hex()?));
-    let moved = match tokio::fs::rename(dst, &old).await {
+    let moved = match rename(dst, &old).await {
         Ok(()) => true,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => return Err(err.into()),
     };
-    if let Err(err) = tokio::fs::rename(staged, dst).await {
-        if moved {
-            let _ = tokio::fs::rename(&old, dst).await;
+    if let Err(err) = rename(staged, dst).await {
+        if moved && let Err(rollback) = rename(&old, dst).await {
+            bail!(
+                "replace failed ({err}); rollback of {} failed ({rollback})",
+                old.display()
+            );
         }
         return Err(err.into());
     }
@@ -290,6 +295,40 @@ mod tests {
         drop(held);
         assert_eq!(std::fs::read(&dst).unwrap(), b"new");
         assert!(!staged.exists());
+    }
+
+    #[tokio::test]
+    async fn replace_exe_restores_original_on_missing_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("mcp-relay.exe");
+        let missing = dir.path().join("missing.new");
+        std::fs::write(&dst, b"old").unwrap();
+        assert!(replace_exe(&missing, &dst).await.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn replace_exe_retries_transient_sharing_violations() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("mcp-relay.exe");
+        let staged = dir.path().join("mcp-relay.new");
+        std::fs::write(&dst, b"old").unwrap();
+        std::fs::write(&staged, b"new").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&staged)
+            .unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(lock);
+        });
+        replace_exe(&staged, &dst).await.unwrap();
+        releaser.await.unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
     }
 
     #[tokio::test]
