@@ -1,73 +1,30 @@
+#[path = "guards/comments.rs"]
+mod comments;
+
 use std::path::{Path, PathBuf};
 
 const MODULE_LINES: usize = 400;
 
-const RUNTIME_DEPENDENCIES: usize = 24;
+const RUNTIME_DEPENDENCIES: usize = 23;
 
-const TOML_FILES: [&str; 5] = [
-    "Cargo.toml",
-    "clippy.toml",
-    "deny.toml",
-    "rust-toolchain.toml",
-    ".rumdl.toml",
-];
+const IGNORED_DIRS: [&str; 3] = ["target", ".git", ".rumdl_cache"];
 
-fn module_size(text: &str) -> Result<(), &'static str> {
-    if text.lines().filter(|line| !line.trim().is_empty()).count() > MODULE_LINES {
-        return Err("GEN-EP-006: module exceeds 400 non-blank lines");
+fn module_size(path: &Path, text: &str) -> Result<(), String> {
+    let count = text.lines().filter(|line| !line.trim().is_empty()).count();
+    if count > MODULE_LINES {
+        return Err(format!(
+            "GEN-EP-019: {} has {count} non-blank lines after formatting (ceiling: {MODULE_LINES})",
+            path.display()
+        ));
     }
     Ok(())
 }
 
-fn toml_comments(text: &str) -> Result<(), &'static str> {
-    if text.lines().any(|line| line.trim_start().starts_with('#')) {
-        return Err("GEN-CS-001: TOML files contain no comment lines");
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum Quote {
-    Single,
-    Double,
-}
-
-fn powershell_comments(text: &str) -> Result<(), &'static str> {
-    let mut quote = None;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some(Quote::Single) => {
-                if ch == '\'' && chars.next_if_eq(&'\'').is_none() {
-                    quote = None;
-                }
-            }
-            Some(Quote::Double) => {
-                if ch == '`' {
-                    let _ = chars.next();
-                } else if ch == '"' {
-                    quote = None;
-                }
-            }
-            None => match ch {
-                '\'' => quote = Some(Quote::Single),
-                '"' => quote = Some(Quote::Double),
-                '#' => return Err("GEN-CS-001: PowerShell files contain no comments"),
-                '<' if chars.peek() == Some(&'#') => {
-                    return Err("GEN-CS-001: PowerShell files contain no comments");
-                }
-                _ => {}
-            },
-        }
-    }
-    Ok(())
-}
-
-fn dependency_count(manifest: &toml::Value) -> Result<(), &'static str> {
+fn dependency_count(manifest: &toml::Value) -> Result<(), String> {
     let base = manifest
         .get("dependencies")
         .and_then(toml::Value::as_table)
-        .ok_or("dependencies must be declared")?
+        .ok_or_else(|| "GEN-EP-025: [dependencies] table is missing from Cargo.toml".to_owned())?
         .len();
     let target = manifest
         .get("target")
@@ -84,14 +41,51 @@ fn dependency_count(manifest: &toml::Value) -> Result<(), &'static str> {
                 .sum::<usize>()
         })
         .unwrap_or_default();
-    if base + target > RUNTIME_DEPENDENCIES {
-        return Err("GEN-EP-008: runtime dependency ceiling exceeded");
+    let total = base + target;
+
+    if total > RUNTIME_DEPENDENCIES {
+        return Err(format!(
+            "GEN-EP-025: Cargo.toml declares {total} runtime dependencies across [dependencies] + [target.*.dependencies] (ceiling: {RUNTIME_DEPENDENCIES})"
+        ));
     }
+
+    Ok(())
+}
+
+fn deny_config(config: &toml::Value) -> Result<(), String> {
+    for section in ["advisories", "licenses", "sources", "bans"] {
+        if config
+            .get(section)
+            .and_then(toml::Value::as_table)
+            .is_none()
+        {
+            return Err(format!(
+                "GEN-EP-025: deny.toml is missing [{section}] section"
+            ));
+        }
+    }
+
+    let allow = config
+        .get("bans")
+        .and_then(|bans| bans.get("build"))
+        .and_then(|build| build.get("allow-build-scripts"))
+        .and_then(toml::Value::as_array);
+    if allow.is_none() {
+        return Err("GEN-EP-025: deny.toml is missing [bans.build].allow-build-scripts".into());
+    }
+
     Ok(())
 }
 
 fn gate(text: &str) -> Result<(), String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+
     for required in [
+        "set -euo pipefail",
         "ast-grep scan",
         "cargo fmt --check",
         "cargo clippy",
@@ -99,116 +93,248 @@ fn gate(text: &str) -> Result<(), String> {
         "cargo build",
         "cargo test",
         "cargo doc",
+        "rumdl check",
+        "bash -n",
         "cargo deny",
     ] {
-        if !text
-            .lines()
-            .any(|line| !line.trim_start().starts_with('#') && line.contains(required))
-        {
+        if !lines.iter().any(|line| line.contains(required)) {
             return Err(format!("GEN-EP-010: gate is missing {required}"));
         }
     }
-    if text.contains("|| true") {
-        return Err("gate cannot silently ignore failures".into());
+
+    if lines
+        .iter()
+        .any(|line| line.contains("cargo clippy") && !line.contains("-D warnings"))
+    {
+        return Err("GEN-RS-019: cargo clippy in gate must pass -D warnings".into());
     }
+
+    if lines.iter().any(|line| {
+        line.contains("cargo ") && !line.contains("cargo fmt") && !line.contains("--locked")
+    }) {
+        return Err("GEN-EP-023: cargo commands in gate must pass --locked".into());
+    }
+
+    let fmt_pos = lines
+        .iter()
+        .position(|line| line.contains("cargo fmt --check"));
+    let test_pos = lines.iter().position(|line| line.contains("cargo test"));
+    if fmt_pos >= test_pos {
+        return Err("GEN-EP-010: cargo fmt --check must run before cargo test".into());
+    }
+
+    if text.contains("|| true") {
+        return Err("GEN-EP-010: gate cannot silently ignore failures".into());
+    }
+
     Ok(())
 }
 
-fn sources(directory: &Path) -> Vec<PathBuf> {
+fn discover(root: &Path, extension: &str) -> Vec<PathBuf> {
     let mut result = Vec::new();
-    for entry in std::fs::read_dir(directory).expect("source directory is readable") {
+    for entry in std::fs::read_dir(root).expect("repository directory is readable") {
         let path = entry.expect("directory entry is readable").path();
         if path.is_dir() {
-            result.extend(sources(&path));
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            if path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| IGNORED_DIRS.contains(&name))
+            {
+                continue;
+            }
+            result.extend(discover(&path, extension));
+        } else if path.extension().is_some_and(|ext| ext == extension) {
             result.push(path);
         }
     }
+    result.sort();
     result
 }
 
 #[test]
 fn repository_invariants_are_present_and_valid() {
-    assert_eq!(MODULE_LINES, 400);
-    assert_eq!(RUNTIME_DEPENDENCIES, 24);
-    for directory in ["src", "tests", "examples"] {
-        let files = sources(Path::new(directory));
-        assert!(
-            !files.is_empty(),
-            "the source guard must not silently inspect nothing"
-        );
-        for path in files {
-            let text = std::fs::read_to_string(&path).expect("Rust source is readable");
-            assert!(
-                module_size(&text).is_ok(),
-                "{} exceeds the 400 non-blank-line module ceiling",
-                path.display()
-            );
+    assert_eq!(
+        MODULE_LINES, 400,
+        "GEN-EP-019 module ceiling is 400 non-blank lines after formatting"
+    );
+    assert_eq!(
+        RUNTIME_DEPENDENCIES, 23,
+        "GEN-EP-020/025 runtime dependency ceiling ratcheted to 23 after removing fs2"
+    );
+
+    let root = Path::new(".");
+    let rust_files = discover(root, "rs");
+    assert!(
+        !rust_files.is_empty(),
+        "the Rust source guard must not silently inspect nothing"
+    );
+    for path in rust_files {
+        let text = std::fs::read_to_string(&path).expect("Rust source is readable");
+        if let Err(error) = module_size(&path, &text) {
+            panic!("{error}");
         }
     }
-    for path in TOML_FILES {
-        let text = std::fs::read_to_string(path).expect("TOML file is readable");
-        assert!(
-            toml_comments(&text).is_ok(),
-            "{path} contains a comment line"
-        );
-    }
+
+    let toml_files = discover(root, "toml");
     assert!(
-        powershell_comments(
-            &std::fs::read_to_string("install.ps1").expect("installer is readable")
-        )
-        .is_ok(),
-        "install.ps1 contains a comment"
+        !toml_files.is_empty(),
+        "the TOML guard must not silently inspect nothing"
     );
+    for path in toml_files {
+        let text = std::fs::read_to_string(&path).expect("TOML file is readable");
+        if let Err(error) = comments::toml_comments(&path, &text) {
+            panic!("{error}");
+        }
+    }
+
+    let ps1_files = discover(root, "ps1");
+    assert!(
+        !ps1_files.is_empty(),
+        "the PowerShell guard must not silently inspect nothing"
+    );
+    for path in ps1_files {
+        let text = std::fs::read_to_string(&path).expect("PowerShell file is readable");
+        if let Err(error) = comments::powershell_comments(&path, &text) {
+            panic!("{error}");
+        }
+    }
+
     let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
-    assert!(dependency_count(&manifest).is_ok());
-    assert!(gate(include_str!("../scripts/check")).is_ok());
+    if let Err(error) = dependency_count(&manifest) {
+        panic!("{error}");
+    }
+
+    assert!(Path::new("deny.toml").is_file());
+    let deny: toml::Value = toml::from_str(include_str!("../deny.toml")).unwrap();
+    if let Err(error) = deny_config(&deny) {
+        panic!("{error}");
+    }
+
+    if let Err(error) = gate(include_str!("../scripts/check")) {
+        panic!("{error}");
+    }
+
     assert!(Path::new("Cargo.lock").is_file());
     assert!(Path::new("rust-toolchain.toml").is_file());
 }
 
 #[test]
 fn module_guard_enforces_both_sides_of_the_boundary() {
-    assert!(module_size(&"line\n".repeat(MODULE_LINES)).is_ok());
-    assert!(module_size(&"line\n\n  \n\t\n".repeat(MODULE_LINES)).is_ok());
-    assert!(module_size(&"line\n".repeat(MODULE_LINES + 1)).is_err());
-}
+    let sample = Path::new("src/sample.rs");
+    assert!(module_size(sample, &"line\n".repeat(MODULE_LINES)).is_ok());
+    assert!(module_size(sample, &"line\n\n  \n\t\n".repeat(MODULE_LINES)).is_ok());
 
-#[test]
-fn toml_comment_guard_rejects_comment_lines_only() {
-    assert!(toml_comments("key = \"#value\"\n[table]\nname = 1 \n").is_ok());
-    assert!(toml_comments("# heading\nkey = 1\n").is_err());
-    assert!(toml_comments("key = 1\n    # indented\n").is_err());
-}
-
-#[test]
-fn powershell_comment_guard_rejects_line_and_block_comments() {
-    assert!(powershell_comments("$x = 'a#b'\n$y = 'it''s # ok'\nWrite-Host \"`\"#<#\"\n").is_ok());
-    assert!(powershell_comments("# note\n$x = 1\n").is_err());
-    assert!(powershell_comments("$x = 1\n    #requires -Version 5\n").is_err());
-    assert!(powershell_comments("$x = 1 # trailing\n").is_err());
-    assert!(powershell_comments("$x = 'a#b' # trailing\n").is_err());
-    assert!(powershell_comments("$x = \"a``\" # trailing\n").is_err());
-    assert!(powershell_comments("<# block #>\n").is_err());
-    assert!(powershell_comments("$x = 1 <# inline block #>\n").is_err());
+    let error = module_size(sample, &"line\n".repeat(MODULE_LINES + 1)).unwrap_err();
+    assert!(error.contains("GEN-EP-019"), "{error}");
+    assert!(error.contains("src/sample.rs"), "{error}");
+    assert!(error.contains(&(MODULE_LINES + 1).to_string()), "{error}");
+    assert!(error.contains(&MODULE_LINES.to_string()), "{error}");
+    assert!(
+        error.contains("non-blank lines after formatting"),
+        "{error}"
+    );
 }
 
 #[test]
 fn dependency_guard_rejects_over_budget_and_missing_manifests() {
-    let table = (0..RUNTIME_DEPENDENCIES)
-        .map(|index| (format!("crate-{index}"), toml::Value::String("1".into())))
-        .collect::<toml::Table>();
-    let mut manifest = toml::Value::Table(toml::Table::from_iter([(
+    let make = |count: usize, prefix: &str| -> toml::Table {
+        (0..count)
+            .map(|i| (format!("{prefix}-{i}"), toml::Value::String("1".into())))
+            .collect()
+    };
+
+    let mut manifest = toml::Table::new();
+    manifest.insert(
         "dependencies".into(),
-        toml::Value::Table(table),
-    )]));
-    assert!(dependency_count(&manifest).is_ok());
+        toml::Value::Table(make(RUNTIME_DEPENDENCIES, "base")),
+    );
+    manifest.insert(
+        "dev-dependencies".into(),
+        toml::Value::Table(make(5, "dev")),
+    );
+    assert!(dependency_count(&toml::Value::Table(manifest.clone())).is_ok());
+
     manifest["dependencies"]
         .as_table_mut()
         .unwrap()
         .insert("extra".into(), toml::Value::String("1".into()));
-    assert!(dependency_count(&manifest).is_err());
+    let error = dependency_count(&toml::Value::Table(manifest)).unwrap_err();
+    assert!(error.contains("GEN-EP-025"), "{error}");
+    assert!(
+        error.contains(&(RUNTIME_DEPENDENCIES + 1).to_string()),
+        "{error}"
+    );
+    assert!(error.contains(&RUNTIME_DEPENDENCIES.to_string()), "{error}");
+    assert!(
+        error.contains("[dependencies] + [target.*.dependencies]"),
+        "{error}"
+    );
+
+    let mut target_table = toml::Table::new();
+    target_table.insert("dependencies".into(), toml::Value::Table(make(1, "win")));
+    let mut targets = toml::Table::new();
+    targets.insert("cfg(windows)".into(), toml::Value::Table(target_table));
+    let mut combined = toml::Table::new();
+    combined.insert(
+        "dependencies".into(),
+        toml::Value::Table(make(RUNTIME_DEPENDENCIES - 1, "base")),
+    );
+    combined.insert("target".into(), toml::Value::Table(targets));
+    assert!(dependency_count(&toml::Value::Table(combined.clone())).is_ok());
+
+    combined["target"]["cfg(windows)"]["dependencies"]
+        .as_table_mut()
+        .unwrap()
+        .insert("win-extra".into(), toml::Value::String("1".into()));
+    let error = dependency_count(&toml::Value::Table(combined)).unwrap_err();
+    assert!(error.contains("GEN-EP-025"), "{error}");
+    assert!(
+        error.contains(&(RUNTIME_DEPENDENCIES + 1).to_string()),
+        "{error}"
+    );
+
     assert!(dependency_count(&toml::Value::Table(toml::Table::new())).is_err());
+}
+
+#[test]
+fn deny_config_requires_supply_chain_sections() {
+    let valid: toml::Value = toml::from_str(include_str!("../deny.toml")).unwrap();
+    assert!(deny_config(&valid).is_ok());
+
+    for section in ["advisories", "licenses", "sources", "bans"] {
+        let mut stripped = valid.as_table().unwrap().clone();
+        stripped.remove(section);
+        assert!(
+            deny_config(&toml::Value::Table(stripped)).is_err(),
+            "{section}"
+        );
+    }
+
+    let mut no_allow = valid.as_table().unwrap().clone();
+    no_allow["bans"].as_table_mut().unwrap().remove("build");
+    assert!(deny_config(&toml::Value::Table(no_allow)).is_err());
+}
+
+#[test]
+fn tree_discovery_prunes_build_and_vcs_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for file in [
+        "src/lib.rs",
+        "nested/cfg.toml",
+        "scripts/run.ps1",
+        "target/gen.rs",
+        ".git/config.toml",
+        ".rumdl_cache/cache.toml",
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+    }
+
+    assert_eq!(discover(root, "rs"), vec![root.join("src/lib.rs")]);
+    assert_eq!(discover(root, "toml"), vec![root.join("nested/cfg.toml")]);
+    assert_eq!(discover(root, "ps1"), vec![root.join("scripts/run.ps1")]);
 }
 
 #[test]
@@ -216,47 +342,19 @@ fn missing_commented_or_ignored_gate_steps_are_rejected() {
     let valid = include_str!("../scripts/check");
     assert!(gate(valid).is_ok());
     assert!(gate("").is_err());
+    assert!(gate(&valid.replace("set -euo pipefail", "")).is_err());
     assert!(gate(&valid.replace("cargo deny", "# cargo deny")).is_err());
     assert!(gate(&valid.replace("ast-grep scan", "# ast-grep scan")).is_err());
+    assert!(gate(&valid.replace("rumdl check", "# rumdl check")).is_err());
+    assert!(gate(&valid.replace("bash -n", "# bash -n")).is_err());
+    assert!(gate(&valid.replace("-D warnings", "")).is_err());
+    assert!(gate(&valid.replace("cargo test --locked", "cargo test")).is_err());
+    assert!(
+        gate(&format!(
+            "{}\ncargo fmt --check",
+            valid.replace("cargo fmt --check", "")
+        ))
+        .is_err()
+    );
     assert!(gate(&format!("{valid}\ntrue || true")).is_err());
-}
-
-fn scan(script: &str, text: &str) -> bool {
-    let dir = tempfile::tempdir().expect("scratch directory is created");
-    let root = dir.path();
-    std::fs::create_dir_all(root.join(".ast-grep/rules")).expect("rule directory is created");
-    std::fs::create_dir_all(root.join("scripts")).expect("script directory is created");
-    for file in [
-        ".ast-grep/sgconfig.yml",
-        ".ast-grep/rules/no-comments-bash.yml",
-    ] {
-        std::fs::copy(file, root.join(file)).expect("ast-grep config is copied");
-    }
-    std::fs::write(root.join("scripts").join(script), text).expect("script is written");
-    std::process::Command::new("ast-grep")
-        .args([
-            "scan",
-            "-c",
-            ".ast-grep/sgconfig.yml",
-            "--no-ignore",
-            "hidden",
-        ])
-        .current_dir(root)
-        .output()
-        .expect("ast-grep is installed")
-        .status
-        .success()
-}
-
-#[test]
-fn comment_ban_scans_extensionless_gate_scripts() {
-    for script in ["check", "container-check"] {
-        let path = format!("scripts/{script}");
-        let text = std::fs::read_to_string(&path).expect("gate script is readable");
-        assert!(scan(script, &text), "{path} should pass the comment ban");
-        assert!(
-            !scan(script, &format!("{text}# note\n")),
-            "{path} comments must fail the comment ban"
-        );
-    }
 }

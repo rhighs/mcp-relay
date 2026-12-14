@@ -215,16 +215,13 @@ pub(crate) async fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
     let file = options.open(path).await?.into_std().await;
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        match fs2::FileExt::try_lock_exclusive(&file) {
+        match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(error)
-                if error.kind() != std::io::ErrorKind::WouldBlock
-                    && error.raw_os_error() != fs2::lock_contended_error().raw_os_error() =>
-            {
-                return Err(error.into());
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() >= deadline => {
+                break;
             }
-            Err(_) if tokio::time::Instant::now() >= deadline => break,
-            Err(_) => tokio::time::sleep(LOCK_POLL).await,
+            Err(std::fs::TryLockError::WouldBlock) => tokio::time::sleep(LOCK_POLL).await,
         }
     }
     bail!("another credential or configuration operation is active")
