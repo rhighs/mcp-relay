@@ -4,6 +4,8 @@ pub(crate) const MAX_NAME: usize = 128;
 
 pub(crate) const SCHEME: &str = "mcp-relay://";
 
+pub(crate) const UPSTREAM_SCOPE: &str = "dev.mcp-relay/upstream";
+
 const RAW: &str = "raw/";
 
 pub(crate) fn prefixed(upstream: &str, name: &str) -> String {
