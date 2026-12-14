@@ -18,11 +18,11 @@ mod gateway_catalogue;
 #[path = "acceptance/gateway_errors.rs"]
 mod gateway_errors;
 
-#[path = "acceptance/legacy.rs"]
-mod legacy;
+#[path = "acceptance/legacy_elicitation.rs"]
+mod legacy_elicitation;
 
-#[path = "acceptance/legacy_edges.rs"]
-mod legacy_edges;
+#[path = "acceptance/legacy_surface.rs"]
+mod legacy_surface;
 
 #[path = "acceptance/lifecycle.rs"]
 mod lifecycle;
