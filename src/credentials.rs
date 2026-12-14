@@ -1,11 +1,35 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
+use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
 use crate::config::{Auth, Config, Upstream};
 use crate::vault::Vault;
+
+const MAX_SECRET_BYTES: usize = 64 * 1024;
+
+const MAX_ENV_NAME_LEN: usize = 128;
+
+const RESERVED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+];
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AuthCommand {
@@ -31,14 +55,21 @@ pub(crate) enum AuthCommand {
     Logout { name: String },
 }
 
+enum SecretSource {
+    Prompt,
+    Stdin,
+}
+
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthCommand) -> Result<()> {
     let vault = Vault::open(home, key_file).await?;
+
     let _guard = match &command {
         AuthCommand::Login { .. } => None,
         AuthCommand::Set { name, .. } | AuthCommand::Logout { name } => {
             Some(vault.lock(name, crate::storage::LOCK_WAIT).await?)
         }
     };
+
     match command {
         AuthCommand::Login {
             name,
@@ -54,64 +85,92 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
             Ok(())
         }
         AuthCommand::Set { name, env, stdin } => {
-            let config = Config::load(home).await?;
-            let upstream = config.upstreams.get(&name).with_context(|| {
-                format!("unknown server {name}; run mcp-relay list to see configured servers")
-            })?;
-            let binding = match upstream {
-                Upstream::Http {
-                    url,
-                    auth: Auth::Bearer,
-                } if env.is_none() => format!("{name}|{url}"),
-                Upstream::Stdio { .. } if env.is_some() => upstream.binding(&name)?,
-                _ => bail!(
-                    "credential target does not match server {name}; use --auth bearer for HTTP servers or --env VARIABLE for stdio servers"
-                ),
-            };
-            if let Some(key) = &env {
-                valid_env_name(key)?;
-            }
-            let secret = if stdin {
-                use tokio::io::AsyncReadExt;
-                let mut input = Zeroizing::new(String::new());
-                tokio::io::stdin()
-                    .take(65_537)
-                    .read_to_string(&mut input)
-                    .await?;
-                if input.len() > 65_536 {
-                    bail!("secret exceeds 64 KiB");
-                }
-                Zeroizing::new(input.trim_end_matches(['\r', '\n']).to_owned())
+            let source = if stdin {
+                SecretSource::Stdin
             } else {
-                Zeroizing::new(
-                    tokio::task::spawn_blocking(|| rpassword::prompt_password("Secret value: "))
-                        .await??,
-                )
+                SecretSource::Prompt
             };
-            if secret.is_empty() || secret.chars().any(char::is_control) {
-                bail!("secret is empty or contains control characters");
-            }
-            if let Some(key) = env {
-                let bytes = vault.read(&name, &binding).await?;
-                let mut variables: std::collections::BTreeMap<String, String> = match bytes {
-                    Some(bytes) => serde_json::from_slice(&bytes)?,
-                    None => Default::default(),
-                };
-                variables.insert(key, secret.to_string());
-                let bytes = Zeroizing::new(serde_json::to_vec(&variables)?);
-                vault.write(&name, &binding, &bytes).await?;
-            } else {
-                vault.write(&name, &binding, secret.as_bytes()).await?;
-            }
-            println!("Credential encrypted. Restart the relay.");
-            Ok(())
+            set(home, &vault, name, env, source).await
         }
+    }
+}
+
+async fn set(
+    home: &Path,
+    vault: &Vault,
+    name: String,
+    env: Option<String>,
+    source: SecretSource,
+) -> Result<()> {
+    let config = Config::load(home).await?;
+    let upstream = config.upstreams.get(&name).with_context(|| {
+        format!("unknown server {name}; run mcp-relay list to see configured servers")
+    })?;
+
+    let binding = match upstream {
+        Upstream::Http {
+            url,
+            auth: Auth::Bearer,
+        } if env.is_none() => format!("{name}|{url}"),
+        Upstream::Stdio { .. } if env.is_some() => upstream.binding(&name)?,
+        _ => bail!(
+            "credential target does not match server {name}; use --auth bearer for HTTP servers or --env VARIABLE for stdio servers"
+        ),
+    };
+
+    if let Some(key) = &env {
+        valid_env_name(key)?;
+    }
+
+    let secret = read_secret(source).await?;
+    if secret.is_empty() || secret.chars().any(char::is_control) {
+        bail!("secret is empty or contains control characters");
+    }
+
+    if let Some(key) = env {
+        let bytes = vault.read(&name, &binding).await?;
+        let mut variables: BTreeMap<String, String> = match bytes {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => BTreeMap::new(),
+        };
+        variables.insert(key, secret.to_string());
+        let bytes = Zeroizing::new(serde_json::to_vec(&variables)?);
+        vault.write(&name, &binding, &bytes).await?;
+    } else {
+        vault.write(&name, &binding, secret.as_bytes()).await?;
+    }
+
+    println!("Credential encrypted. Restart the relay.");
+    Ok(())
+}
+
+async fn read_secret(source: SecretSource) -> Result<Zeroizing<String>> {
+    match source {
+        SecretSource::Stdin => {
+            let limit = u64::try_from(MAX_SECRET_BYTES)? + 1;
+            let mut input = Zeroizing::new(String::new());
+            tokio::io::stdin()
+                .take(limit)
+                .read_to_string(&mut input)
+                .await?;
+
+            if input.len() > MAX_SECRET_BYTES {
+                bail!("secret exceeds 64 KiB");
+            }
+
+            Ok(Zeroizing::new(
+                input.trim_end_matches(['\r', '\n']).to_owned(),
+            ))
+        }
+        SecretSource::Prompt => Ok(Zeroizing::new(
+            tokio::task::spawn_blocking(|| rpassword::prompt_password("Secret value: ")).await??,
+        )),
     }
 }
 
 pub(crate) fn valid_env_name(name: &str) -> Result<()> {
     if name.is_empty()
-        || name.len() > 128
+        || name.len() > MAX_ENV_NAME_LEN
         || name
             .bytes()
             .next()
@@ -124,26 +183,10 @@ pub(crate) fn valid_env_name(name: &str) -> Result<()> {
             "environment name must use uppercase letters, digits and underscores, starting with a letter or underscore"
         );
     }
-    if [
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "LANG",
-        "LD_PRELOAD",
-        "DYLD_INSERT_LIBRARIES",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "TEMP",
-        "TMP",
-    ]
-    .contains(&name)
-    {
+
+    if RESERVED_ENV.contains(&name) {
         bail!("reserved runtime environment variable {name}");
     }
+
     Ok(())
 }

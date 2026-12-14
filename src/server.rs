@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
+use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
@@ -20,10 +21,17 @@ pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 
 pub(crate) const BIND_RETRY: Duration = Duration::from_secs(SHUTDOWN_DRAIN.as_secs() + 2);
 
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+const BIND_POLL: Duration = Duration::from_millis(100);
+
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = Config::load(home).await?;
     let vault = crate::vault::Vault::open(home, key_file).await?;
-    let token = String::from_utf8(crate::relay::access_token(&vault).await?.to_vec())?;
+    let token_bytes = crate::relay::access_token(&vault).await?;
+    let token = Arc::<str>::from(std::str::from_utf8(&token_bytes)?);
+    drop(token_bytes);
+
     let gateway = Gateway::new(&config, vault);
     let mcp_stop = CancellationToken::new();
     let service = StreamableHttpService::new(
@@ -34,50 +42,57 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default()
             .with_cancellation_token(mcp_stop.child_token())
-            .with_max_request_body_bytes(1024 * 1024)
+            .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
             .with_json_response(true)
             .with_legacy_session_mode(false),
     );
+
     let router = axum::Router::new()
         .nest_service("/mcp", service)
         .route("/health", axum::routing::get(|| async { "ok" }))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(middleware::from_fn_with_state(
-            Arc::<str>::from(token),
-            authorize,
-        ));
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(token, authorize));
+
     let listener = bind(config.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "relay listening");
+
     let http_stop = CancellationToken::new();
     let stopped = http_stop.clone();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async move { stopped.cancelled().await })
         .into_future();
     tokio::pin!(server);
+
     let result = tokio::select! {
         result = &mut server => result,
         () = signal() => {
             http_stop.cancel();
             match tokio::time::timeout(SHUTDOWN_DRAIN, &mut server).await {
                 Ok(result) => result,
-                Err(_) => { tracing::warn!("forced HTTP shutdown after grace period"); Ok(()) }
+                Err(_) => {
+                    tracing::warn!("forced HTTP shutdown after grace period");
+                    Ok(())
+                }
             }
         }
     };
+
     mcp_stop.cancel();
     gateway.close().await;
+
     result.context("serve HTTP")
 }
 
 async fn bind(addr: std::net::SocketAddr) -> Result<tokio::net::TcpListener> {
     let deadline = tokio::time::Instant::now() + BIND_RETRY;
+
     loop {
         match tokio::net::TcpListener::bind(addr).await {
             Err(err)
                 if err.kind() == std::io::ErrorKind::AddrInUse
                     && tokio::time::Instant::now() < deadline =>
             {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(BIND_POLL).await;
             }
             res => return res.context("bind listener"),
         }
@@ -95,23 +110,28 @@ async fn signal() {
             windows::ctrl_logoff(),
         ) {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = brk.recv() => {},
-                _ = close.recv() => {},
-                _ = shutdown.recv() => {},
-                _ = logoff.recv() => {},
+                _ = tokio::signal::ctrl_c() => {}
+                _ = brk.recv() => {}
+                _ = close.recv() => {}
+                _ = shutdown.recv() => {}
+                _ = logoff.recv() => {}
             }
             return;
         }
     }
+
     #[cfg(unix)]
     {
         let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
         if let Ok(mut terminate) = terminate {
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
             return;
         }
     }
+
     let _ = tokio::signal::ctrl_c().await;
 }
 
@@ -119,6 +139,7 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
     if request.headers().contains_key("origin") {
         return StatusCode::FORBIDDEN.into_response();
     }
+
     let host = request
         .headers()
         .get("host")
@@ -133,6 +154,7 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
     if !host_allowed {
         return StatusCode::FORBIDDEN.into_response();
     }
+
     let supplied = request
         .headers()
         .get("authorization")
@@ -142,6 +164,7 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
     {
         return (StatusCode::UNAUTHORIZED, [("www-authenticate", "Bearer")]).into_response();
     }
+
     next.run(request).await
 }
 
@@ -153,7 +176,6 @@ fn bearer_credentials(value: &str) -> Option<&str> {
 }
 
 fn token_matches(expected: &[u8], supplied: &[u8]) -> bool {
-    use subtle::ConstantTimeEq;
     expected.ct_eq(supplied).into()
 }
 
@@ -164,6 +186,7 @@ mod tests {
     #[test]
     fn bearer_comparison_rejects_prefix_and_empty() {
         assert!(token_matches(b"secret", b"secret"));
+
         for invalid in [b"".as_slice(), b"secre", b"secret-extra", b"Secret"] {
             assert!(!token_matches(b"secret", invalid));
         }
@@ -179,6 +202,7 @@ mod tests {
         ] {
             assert_eq!(bearer_credentials(header), Some("secret"), "{header:?}");
         }
+
         for header in ["Bearer", "Bearersecret", "Basic secret", "Token secret"] {
             assert_eq!(bearer_credentials(header), None, "{header:?}");
         }
