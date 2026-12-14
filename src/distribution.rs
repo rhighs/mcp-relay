@@ -79,8 +79,11 @@ impl Github {
         destination: &Path,
     ) -> Result<()> {
         let binary = release.asset(asset_name)?;
-        if binary.size == 0 || binary.size > MAX_BINARY_BYTES {
-            bail!("release binary exceeds the download limit");
+        if binary.size == 0 {
+            bail!("release binary is empty");
+        }
+        if binary.size > MAX_BINARY_BYTES {
+            bail!("release binary exceeds the 64 MiB download limit");
         }
 
         let checksums = release.asset("checksums.txt")?;
@@ -155,13 +158,13 @@ fn asset_name(os: &str, arch: &str, proc_translated: &[u8]) -> Result<String> {
         "macos" => "darwin",
         "linux" => "linux",
         "windows" => "windows",
-        _ => bail!("updates support macOS, Linux and Windows"),
+        _ => bail!("unsupported OS {os}; updates support macOS, Linux, and Windows"),
     };
     let architecture = match arch {
         "aarch64" => "arm64",
         "x86_64" if os == "darwin" && proc_translated.trim_ascii() == b"1" => "arm64",
         "x86_64" => "x86_64",
-        _ => bail!("updates support ARM64 and x86_64"),
+        _ => bail!("unsupported architecture {arch}; updates support ARM64 and x86_64"),
     };
     let suffix = if os == "windows" { ".exe" } else { "" };
     Ok(format!("mcp-relay-{os}-{architecture}{suffix}"))

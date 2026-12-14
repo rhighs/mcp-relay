@@ -73,7 +73,9 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
-    #[command(about = "Generate a container master-key file; mount separately from the vault")]
+    #[command(
+        about = "Generate a 32-byte vault key file for Linux or containers; store it separately from the vault"
+    )]
     Keygen {
         #[arg(long)]
         out: PathBuf,
@@ -117,13 +119,13 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
             .or_else(|| {
                 std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("mcp-relay"))
             })
-            .context("set --home or LOCALAPPDATA")?
+            .context("relay home directory not found; set --home or LOCALAPPDATA")?
     } else {
         cli.home
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/mcp-relay"))
             })
-            .context("set --home or HOME")?
+            .context("relay home directory not found; set --home or HOME")?
     };
     if !home.is_absolute() {
         bail!("--home must be an absolute path");
@@ -209,7 +211,7 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
             };
             let mut config = Config::load(&home).await?;
             if config.upstreams.contains_key(&name) {
-                bail!("server exists; remove it before replacing its identity");
+                bail!("server {name} already exists; remove it first with mcp-relay remove {name}");
             }
             config.upstreams.insert(name.clone(), upstream);
             config.save(&home).await?;
@@ -219,7 +221,7 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
         Command::Remove { name } => {
             let mut config = Config::load(&home).await?;
             if config.upstreams.remove(&name).is_none() {
-                bail!("unknown server {name}");
+                bail!("unknown server {name}; run mcp-relay list to see configured servers");
             }
             Vault::open(&home, key_file).await?.remove(&name).await?;
             config.save(&home).await?;
@@ -283,7 +285,7 @@ async fn init(
     if vault.read("relay-access", "local-access").await?.is_none() {
         let mut random = Zeroizing::new([0_u8; 32]);
         getrandom::fill(random.as_mut())
-            .map_err(|_| anyhow::anyhow!("secure random unavailable"))?;
+            .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
         let token = Zeroizing::new(
             random
                 .iter()
@@ -312,7 +314,7 @@ pub(crate) async fn access_token(vault: &Vault) -> Result<Zeroizing<Vec<u8>>> {
     vault
         .read("relay-access", "local-access")
         .await?
-        .context("relay access token missing; run init")
+        .context("relay access token missing; run mcp-relay init")
 }
 
 pub(crate) fn endpoint(config: &Config) -> String {
@@ -363,7 +365,7 @@ pub(crate) async fn health(config: &Config, vault: &Vault) -> Result<()> {
         .timeout(Duration::from_secs(5))
         .send()
         .await
-        .context("relay unavailable; run serve or service install")?
+        .context("relay unavailable; run mcp-relay serve or mcp-relay service install")?
         .error_for_status()?;
     Ok(())
 }

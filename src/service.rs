@@ -9,6 +9,13 @@ const HEALTH_WAIT: std::time::Duration =
 const BOOTSTRAP_RETRY: std::time::Duration =
     std::time::Duration::from_secs(crate::server::SHUTDOWN_DRAIN.as_secs() + 5);
 
+#[cfg(target_os = "linux")]
+const HEALTH_FAILURE: &str =
+    "service installed but not healthy; inspect logs with journalctl --user -u mcp-relay.service";
+
+#[cfg(not(target_os = "linux"))]
+const HEALTH_FAILURE: &str = "service installed but not healthy; inspect service.log";
+
 pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = crate::config::Config::load(home).await?;
     let vault = crate::vault::Vault::open(home, key_file).await?;
@@ -45,7 +52,7 @@ pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> 
         }
     })
     .await
-    .context("service installed but not healthy; inspect service.log")?;
+    .context(HEALTH_FAILURE)?;
     println!("Background service is healthy. It starts on user login and restarts after failure.");
     Ok(())
 }

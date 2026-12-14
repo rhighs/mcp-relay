@@ -39,7 +39,7 @@ pub(crate) async fn login(
         auth: Auth::Oauth,
     }) = config.upstreams.get(name)
     else {
-        bail!("login requires an HTTP upstream with OAuth authentication");
+        bail!("server {name} is not an HTTP OAuth upstream; add it with --url and --auth oauth");
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let redirect = format!("http://{}/callback", listener.local_addr()?);

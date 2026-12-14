@@ -24,7 +24,7 @@ pub(crate) async fn run(home: &std::path::Path, version: Option<&str>, mode: Mod
     .await?;
     let asset = crate::distribution::platform_asset()?;
 
-    println!("Downloading mcp-relay {latest} for {asset}…");
+    println!("Downloading {asset} ({latest})...");
     github.install(&release, &asset, &executable).await?;
     println!(
         "Updated {} to {latest} (SHA-256 verified).",
@@ -36,10 +36,14 @@ pub(crate) async fn run(home: &std::path::Path, version: Option<&str>, mode: Mod
     };
     crate::service::copy_binary(&executable, &service)
         .await
-        .context("binary updated; background service binary replacement failed")?;
+        .context(
+            "binary updated, but replacing the background service binary failed; run mcp-relay service install",
+        )?;
     crate::service::restart(home)
         .await
-        .context("binary updated; background service restart failed")?;
+        .context(
+            "binary updated, but restarting the background service failed; run mcp-relay service restart",
+        )?;
     println!("Restarted the background service at {}.", service.display());
 
     Ok(())

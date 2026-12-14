@@ -224,7 +224,7 @@ pub(crate) async fn lock(path: &Path, wait: Duration) -> Result<std::fs::File> {
             Err(std::fs::TryLockError::WouldBlock) => tokio::time::sleep(LOCK_POLL).await,
         }
     }
-    bail!("another credential or configuration operation is active")
+    bail!("another credential or configuration operation is active; wait and retry")
 }
 
 #[cfg(test)]

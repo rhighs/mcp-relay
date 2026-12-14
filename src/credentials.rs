@@ -17,7 +17,9 @@ pub(crate) enum AuthCommand {
         #[arg(long)]
         scope: Vec<String>,
     },
-    #[command(about = "Enter a bearer token using a masked prompt, never an argument")]
+    #[command(
+        about = "Store a bearer token or stdio environment secret from a masked prompt or stdin"
+    )]
     Set {
         name: String,
         #[arg(long)]
@@ -45,7 +47,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
         } => crate::login::login(home, vault, &name, client_id, scope).await,
         AuthCommand::Logout { name } => {
             if !Config::load(home).await?.upstreams.contains_key(&name) {
-                bail!("unknown server {name}");
+                bail!("unknown server {name}; run mcp-relay list to see configured servers");
             }
             vault.remove(&name).await?;
             println!("Local credential removed. Restart the relay.");
@@ -53,14 +55,18 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
         }
         AuthCommand::Set { name, env, stdin } => {
             let config = Config::load(home).await?;
-            let upstream = config.upstreams.get(&name).context("unknown server")?;
+            let upstream = config.upstreams.get(&name).with_context(|| {
+                format!("unknown server {name}; run mcp-relay list to see configured servers")
+            })?;
             let binding = match upstream {
                 Upstream::Http {
                     url,
                     auth: Auth::Bearer,
                 } if env.is_none() => format!("{name}|{url}"),
                 Upstream::Stdio { .. } if env.is_some() => upstream.binding(&name)?,
-                _ => bail!("use bearer auth for HTTP, or --env VARIABLE for stdio"),
+                _ => bail!(
+                    "credential target does not match server {name}; use --auth bearer for HTTP servers or --env VARIABLE for stdio servers"
+                ),
             };
             if let Some(key) = &env {
                 valid_env_name(key)?;
@@ -137,7 +143,7 @@ pub(crate) fn valid_env_name(name: &str) -> Result<()> {
     ]
     .contains(&name)
     {
-        bail!("reserved runtime environment variable");
+        bail!("reserved runtime environment variable {name}");
     }
     Ok(())
 }

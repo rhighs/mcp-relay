@@ -43,7 +43,7 @@ Ops (MCP method):
   read <uri>                                      resources/read
   complete <prompt|template> <argument> [<prefix>]  completion/complete
 
-Body: '{\"key\":\"value\"} or - to read stdin; flags override body keys.
+Body: '{\"key\":\"value\"}' or - to read stdin; flags override body keys.
 Secrets go only in the stdin body. --json and --timeout go before SERVER;
 everything after SERVER reaches the op. A server named like an op still works.
 
@@ -54,7 +54,7 @@ Exit codes:
   3  the tool returned isError
   4  rejected by the relay or upstream; not retryable as is
   5  transient failure; the call may have taken effect
-  6  relay unreachable or unauthorised
+  6  relay unreachable or unauthorized
   7  unsupported by the relay
 130  interrupted";
 
@@ -224,7 +224,9 @@ async fn execute(
     };
     if !config.upstreams.contains_key(&server) {
         if Op::has_subcommand(&server) {
-            return Err(usage("name a server before the op"));
+            return Err(usage(format!(
+                "unknown server {server}; name a server before the op"
+            )));
         }
         let names = config.upstreams.keys().map(String::as_str);
         return Err(ops::unknown("server", &server, names));

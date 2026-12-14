@@ -27,7 +27,7 @@
         'X64' { $target = 'windows-x86_64' }
         'Arm64' { $target = 'windows-arm64' }
         default {
-            throw "mcp-relay's installer supports windows-x86_64 and windows-arm64. Detected: $arch. Build from a checkout instead: cargo install --git $repo --locked"
+            throw "Unsupported platform: Windows $arch. Supported targets: windows-x86_64 and windows-arm64. Build from source instead: cargo install --git $repo --locked"
         }
     }
 
@@ -45,11 +45,11 @@
             if ($fields.Count -eq 2 -and $fields[1].TrimStart('*') -eq $asset) { $fields[0] }
         })
         if ($expected.Count -ne 1) {
-            throw "checksums.txt has no single entry for $asset; refusing to install."
+            throw "checksums.txt must contain exactly one entry for $asset; refusing to install."
         }
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $download).Hash
         if ($actual -ne $expected[0]) {
-            throw "checksum mismatch for ${asset}: expected $($expected[0]), got $actual; refusing to install."
+            throw "Checksum mismatch for ${asset}: expected $($expected[0]), got $actual; refusing to install."
         }
 
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -68,12 +68,12 @@
         } catch {
             if ($moved) { Move-Item -LiteralPath $old -Destination $exe }
             Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
-            throw "could not write $exe; the previous binary was kept."
+            throw "Could not write $exe; the previous binary was kept."
         }
         foreach ($stale in @(Get-ChildItem -LiteralPath $dir -Filter 'mcp-relay.old-*.exe')) {
             try { Remove-Item -LiteralPath $stale.FullName -Force } catch { }
         }
-        Write-Host "installed $exe"
+        Write-Host "Installed $exe"
 
         $normalized = [Environment]::ExpandEnvironmentVariables($dir).TrimEnd('\')
         if ($env:MCP_RELAY_NO_MODIFY_PATH -ne '1' -and $env:MCP_RELAY_NO_MODIFY_PATH -ne 'true') {
@@ -91,7 +91,7 @@
                     $updated = $dir
                     if ($rawPath) { $updated = $rawPath.TrimEnd(';') + ';' + $dir }
                     $envKey.SetValue('Path', $updated, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-                    Write-Host "added $dir to your user PATH"
+                    Write-Host "Added $dir to your user PATH"
                     $notify = $true
                 }
             } finally {
@@ -110,7 +110,7 @@
         }
 
         if ($env:MCP_RELAY_NO_PROMPT -eq '1' -or $env:MCP_RELAY_NO_PROMPT -eq 'true') {
-            Write-Host "skipping setup (MCP_RELAY_NO_PROMPT=$env:MCP_RELAY_NO_PROMPT); run: mcp-relay init; mcp-relay service install"
+            Write-Host "Skipping setup (MCP_RELAY_NO_PROMPT=$env:MCP_RELAY_NO_PROMPT); run: mcp-relay init; mcp-relay service install"
             return
         }
         & $exe init

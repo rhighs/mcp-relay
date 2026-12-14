@@ -15,7 +15,7 @@ use crate::naming::{parse_resource, prefixed, resource_uri, template_uri};
 const RELAY_SCHEME: &str = "mcp-relay://";
 
 const EMPTY_HINT: &str =
-    "if unexpected run mcp-relay doctor, and restart the relay after config changes";
+    "if unexpected, run mcp-relay doctor or restart the relay after config changes";
 
 #[derive(Debug)]
 pub(crate) struct Session<'a> {

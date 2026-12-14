@@ -35,9 +35,9 @@ case "${os_name}/${arch_name}" in
     target="linux-arm64"
     ;;
   *)
-    echo "mcp-relay's installer supports darwin-arm64, darwin-x86_64, linux-x86_64 and linux-arm64. Detected: ${os_name} ${arch_name}." >&2
+    echo "Unsupported platform: ${os_name} ${arch_name}. Supported targets: darwin-arm64, darwin-x86_64, linux-x86_64, and linux-arm64." >&2
     echo "On Windows, run in PowerShell: irm https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.ps1 | iex" >&2
-    echo "Build from a checkout instead: cargo install --git ${REPO_URL} --locked" >&2
+    echo "Build from source instead: cargo install --git ${REPO_URL} --locked" >&2
     exit 1
     ;;
 esac
@@ -47,12 +47,12 @@ if command -v sha256sum >/dev/null 2>&1; then
 elif command -v shasum >/dev/null 2>&1; then
   sha256_of() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
 else
-  echo "sha256sum or shasum is required to verify the download." >&2
+  echo "Neither sha256sum nor shasum was found on PATH; install one to verify downloads and rerun the installer." >&2
   exit 1
 fi
 
 if ! command -v curl >/dev/null 2>&1; then
-  echo "curl was not found on PATH." >&2
+  echo "curl was not found on PATH; install curl and rerun the installer." >&2
   exit 1
 fi
 
@@ -65,13 +65,13 @@ curl -fsSL "${BASE_URL}/checksums.txt" -o "${tmp}/checksums.txt"
 
 expected="$(awk -v f="${asset}" '$2 == f || $2 == "*" f { n++; h = $1 } END { if (n == 1) print h }' "${tmp}/checksums.txt")"
 if [ -z "${expected}" ]; then
-  echo "checksums.txt has no single entry for ${asset}; refusing to install." >&2
+  echo "checksums.txt must contain exactly one entry for ${asset}; refusing to install." >&2
   exit 1
 fi
 
 actual="$(sha256_of "${tmp}/${asset}")"
 if [ "${actual}" != "${expected}" ]; then
-  echo "checksum mismatch for ${asset}: expected ${expected}, got ${actual}; refusing to install." >&2
+  echo "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}; refusing to install." >&2
   exit 1
 fi
 
@@ -79,22 +79,29 @@ mkdir -p "${INSTALL_DIR}"
 stage="${INSTALL_DIR}/.mcp-relay.tmp.$$"
 if ! { cp "${tmp}/${asset}" "${stage}" && chmod 0755 "${stage}" && mv -f "${stage}" "${INSTALL_DIR}/mcp-relay"; }; then
   rm -f "${stage}"
-  echo "could not write ${INSTALL_DIR}/mcp-relay; the previous binary was kept." >&2
+  echo "Could not write ${INSTALL_DIR}/mcp-relay; the previous binary was kept." >&2
   exit 1
 fi
 
-echo "installed ${INSTALL_DIR}/mcp-relay"
+echo "Installed ${INSTALL_DIR}/mcp-relay"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*)
     ;;
   *)
-    echo "add ${INSTALL_DIR} to PATH to run mcp-relay from a shell." >&2
+    echo "Add ${INSTALL_DIR} to PATH to run mcp-relay from a shell." >&2
     ;;
 esac
 
 case "${NO_PROMPT}" in
   1|[Tt][Rr][Uu][Ee])
-    echo "skipping setup (MCP_RELAY_NO_PROMPT=${NO_PROMPT}); run: mcp-relay init && mcp-relay service install"
+    if [ "${os_name}" != "Darwin" ] && [ -z "${MCP_RELAY_VAULT_KEY_FILE:-}" ]; then
+      echo "Skipping setup (MCP_RELAY_NO_PROMPT=${NO_PROMPT}). Linux keeps the vault key in a separate file. Finish setup with:"
+      echo "  mcp-relay keygen --out ~/.config/mcp-relay.key"
+      echo "  export MCP_RELAY_VAULT_KEY_FILE=~/.config/mcp-relay.key"
+      echo "  mcp-relay init && mcp-relay service install"
+    else
+      echo "Skipping setup (MCP_RELAY_NO_PROMPT=${NO_PROMPT}); run: mcp-relay init && mcp-relay service install"
+    fi
     exit 0
     ;;
 esac

@@ -48,7 +48,7 @@ pub(crate) fn valid_name(name: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        bail!("upstream name must contain 1–32 lowercase letters, digits, or hyphens");
+        bail!("upstream name must contain 1-32 lowercase letters, digits, or hyphens");
     }
     Ok(())
 }
@@ -56,7 +56,7 @@ pub(crate) fn valid_name(name: &str) -> Result<()> {
 impl Config {
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=256).contains(&self.concurrency) || !(1..=3600).contains(&self.timeout_seconds) {
-            bail!("concurrency must be 1–256 and timeout_seconds must be 1–3600");
+            bail!("concurrency must be 1-256 and timeout_seconds must be 1-3600");
         }
         if !self.listen.ip().is_loopback() && !self.listen.ip().is_unspecified() {
             bail!("listen must be a loopback or unspecified address");
@@ -78,7 +78,7 @@ impl Config {
                         || url.query().is_some()
                     {
                         bail!(
-                            "upstream URLs cannot contain credentials, queries, or fragments; use token-file or OAuth"
+                            "upstream URLs cannot contain credentials, queries, or fragments; use --auth bearer with mcp-relay auth set, or --auth oauth with mcp-relay auth login"
                         );
                     }
                     let local = url.host_str().is_some_and(|host| {

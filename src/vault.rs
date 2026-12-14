@@ -14,6 +14,12 @@ const NONCE_LENGTH: usize = 24;
 #[cfg(any(target_os = "macos", windows))]
 const KEYCHAIN_LOCK_WAIT: Duration = Duration::from_secs(120);
 
+#[cfg(target_os = "macos")]
+const KEYSTORE_FAILURE: &str = "cannot access macOS Keychain; unlock it and retry";
+
+#[cfg(windows)]
+const KEYSTORE_FAILURE: &str = "cannot access Windows Credential Manager; unlock it and retry";
+
 #[derive(Clone)]
 pub(crate) struct Vault {
     directory: PathBuf,
@@ -112,7 +118,7 @@ impl Vault {
             .map_err(|_| anyhow::anyhow!("invalid vault key"))?;
         cipher.decrypt(XNonce::from_slice(&bytes[MAGIC.len()..MAGIC.len() + NONCE_LENGTH]), Payload {
             msg: &bytes[MAGIC.len() + NONCE_LENGTH..], aad: binding.as_bytes(),
-        }).map_err(|_| anyhow::anyhow!("vault authentication failed: wrong key, changed upstream URL, or tampered entry"))
+        }).map_err(|_| anyhow::anyhow!("vault authentication failed: wrong key, changed upstream configuration, or tampered entry"))
     }
 }
 
@@ -139,9 +145,7 @@ fn platform_key(account: &str, directory: &Path) -> Result<[u8; 32]> {
             entry.set_secret(&key)?;
             Ok(key)
         }
-        Err(error) => Err(error).context(
-            "unlock the OS credential store (macOS Keychain / Windows Credential Manager) to access the vault",
-        ),
+        Err(error) => Err(error).context(KEYSTORE_FAILURE),
     }
 }
 
@@ -169,7 +173,9 @@ fn refuse_key_for_existing_entries(account: &str, directory: &Path) -> Result<()
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn platform_key(_account: &str, _directory: &Path) -> Result<[u8; 32]> {
-    bail!("set --vault-key-file or MCP_RELAY_VAULT_KEY_FILE to a separately mounted 32-byte secret")
+    bail!(
+        "vault key file required on this platform; create one with mcp-relay keygen and pass --vault-key-file or set MCP_RELAY_VAULT_KEY_FILE"
+    )
 }
 
 #[cfg(test)]

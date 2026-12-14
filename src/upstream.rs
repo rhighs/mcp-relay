@@ -175,7 +175,11 @@ pub(crate) async fn connect<S: Handler>(
                 let bytes = vault
                     .read(name, &format!("{name}|{url}"))
                     .await?
-                    .context("missing bearer credential; run auth set")?;
+                    .with_context(|| {
+                        format!(
+                            "missing bearer credential for {name}; run mcp-relay auth set {name}"
+                        )
+                    })?;
                 let token = std::str::from_utf8(&bytes)?.trim();
                 if token.is_empty() || token.chars().any(char::is_control) {
                     bail!("invalid bearer credential");
@@ -186,7 +190,7 @@ pub(crate) async fn connect<S: Handler>(
                 let mut authorization = AuthorizationManager::new(url).await?;
                 authorization.set_credential_store(Credentials::new(vault.clone(), name, url));
                 if !authorization.initialize_from_store().await? {
-                    bail!("run auth login for {name}");
+                    bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
                 }
                 let client = AuthClient::new(http, authorization);
                 return serve(handler, || {
