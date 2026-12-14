@@ -10,7 +10,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use rmcp::{ErrorData, ServerHandler};
 
-use crate::support::{Relay, fixture::Fixture};
+use crate::support::{Fixture, Relay};
 
 #[derive(Clone)]
 struct CachedUpstream(Arc<AtomicBool>);

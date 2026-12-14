@@ -15,7 +15,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use tokio::io::AsyncBufReadExt;
 
-use crate::support::{Relay, fixture::Fixture};
+use crate::support::{Fixture, Relay};
 
 #[derive(Clone)]
 struct Provider {

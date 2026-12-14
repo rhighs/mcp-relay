@@ -11,7 +11,7 @@ use rmcp::service::{NotificationContext, RoleClient};
 use rmcp::{ClientHandler, ServiceError};
 use tokio::sync::mpsc;
 
-use crate::support::{Relay, fixture::DOCUMENT};
+use crate::support::{DOCUMENT, Relay};
 
 const WRAPPED_DOCUMENT: &str = "mcp-relay://stdio/?uri=fixture%3A%2F%2Fdocument%3Fx%3D1";
 

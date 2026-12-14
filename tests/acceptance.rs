@@ -48,7 +48,7 @@ async fn aggregates_real_http_and_stdio_with_colliding_names_and_pagination() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let service = StreamableHttpService::new(
-        || Ok(support::fixture::Fixture),
+        || Ok(support::Fixture),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default().with_json_response(true),
     );

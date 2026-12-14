@@ -6,7 +6,7 @@ use rmcp::model::{
 };
 use rmcp::{ErrorData, ServiceError};
 
-use crate::support::{Relay, fixture::INVALID_MESSAGE};
+use crate::support::{INVALID_MESSAGE, Relay};
 
 fn echo(arguments: serde_json::Value) -> CallToolRequestParams {
     let mut request = CallToolRequestParams::new("stdio__echo");
