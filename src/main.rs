@@ -1,14 +1,13 @@
 mod catalogue;
 mod cli;
 mod config;
+mod console;
 mod credentials;
 mod distribution;
 mod gateway;
 mod login;
 mod naming;
 mod run;
-#[cfg(windows)]
-mod schtasks;
 mod server;
 mod service;
 mod storage;

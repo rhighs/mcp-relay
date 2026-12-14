@@ -132,7 +132,7 @@ pub(crate) async fn run() -> Result<std::process::ExitCode> {
     }
     let background = matches!(cli.command, Command::Serve { background: true }) && cfg!(windows);
     init_tracing(if background {
-        detach_console();
+        crate::console::detach();
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -333,16 +333,8 @@ fn quote(path: &Path) -> String {
 
 #[cfg(windows)]
 fn quote(path: &Path) -> String {
-    crate::schtasks::quote(&path.to_string_lossy())
+    crate::service::quote(&path.to_string_lossy())
 }
-
-#[cfg(windows)]
-fn detach_console() {
-    crate::schtasks::detach_console();
-}
-
-#[cfg(not(windows))]
-fn detach_console() {}
 
 fn init_tracing(writer: BoxMakeWriter) {
     tracing_subscriber::fmt()
