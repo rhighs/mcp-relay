@@ -368,6 +368,7 @@ fn reject_cursor(request: Option<PaginatedRequestParams>) -> Result<(), ErrorDat
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
+
     fn assert_future_send<F: Future + Send>(_: F) {}
 
     assert_send_sync::<Gateway>();

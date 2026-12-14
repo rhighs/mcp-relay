@@ -103,6 +103,7 @@ async fn signal() {
     #[cfg(windows)]
     {
         use tokio::signal::windows;
+
         if let (Ok(mut brk), Ok(mut close), Ok(mut shutdown), Ok(mut logoff)) = (
             windows::ctrl_break(),
             windows::ctrl_close(),

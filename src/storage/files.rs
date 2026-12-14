@@ -148,6 +148,7 @@ pub(crate) async fn read_private(path: &Path) -> Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+
         if metadata.permissions().mode() & 0o077 != 0 {
             bail!("credential file must be owner-only (chmod 600)");
         }
@@ -183,6 +184,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(read_private(&path).await.is_err());
         }

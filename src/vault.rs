@@ -216,6 +216,7 @@ fn platform_key(_account: &str, _directory: &Path) -> Result<[u8; KEY_LENGTH]> {
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
+
     fn assert_future_send<F: std::future::Future + Send>(_: F) {}
 
     assert_send_sync::<Vault>();
