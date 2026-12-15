@@ -18,6 +18,9 @@ mod gateway_catalogue;
 #[path = "acceptance/gateway_errors.rs"]
 mod gateway_errors;
 
+#[path = "acceptance/hot_reload.rs"]
+mod hot_reload;
+
 #[path = "acceptance/legacy_elicitation.rs"]
 mod legacy_elicitation;
 

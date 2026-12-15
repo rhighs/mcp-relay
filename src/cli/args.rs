@@ -50,7 +50,7 @@ pub(super) enum Command {
         #[arg(long, value_enum)]
         disclosure: Option<DisclosureMode>,
     },
-    #[command(about = "Register a server. Restart the service after configuration changes")]
+    #[command(about = "Register a server; running relays reload configuration automatically")]
     Add {
         name: String,
         #[arg(long, conflicts_with = "command", required_unless_present = "command")]

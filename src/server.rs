@@ -14,8 +14,9 @@ use rmcp::transport::streamable_http_server::{
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, Disclosure};
+use crate::config::Disclosure;
 use crate::gateway::Gateway;
+use crate::reload::{ReloadSignal, Reloader, load_initial};
 
 pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 
@@ -30,16 +31,24 @@ pub(crate) async fn run(
     key_file: Option<&Path>,
     disclosure: Option<Disclosure>,
 ) -> Result<()> {
-    let mut config = Config::load(home).await?;
-    if let Some(mode) = disclosure {
-        config.disclosure = mode;
-    }
-    let vault = crate::vault::Vault::open(home, config.credentials, key_file).await?;
+    let loaded = load_initial(home, disclosure).await?;
+    let listen = loaded.config.listen;
+    let vault = crate::vault::Vault::open(home, loaded.config.credentials, key_file).await?;
     let token_bytes = crate::relay::access_token(&vault).await?;
     let token = Arc::<str>::from(std::str::from_utf8(&token_bytes)?);
     drop(token_bytes);
 
-    let gateway = Gateway::new(&config, vault);
+    let gateway = Gateway::new(&loaded.config, vault.clone());
+    let reloader = Reloader::new(
+        home.to_path_buf(),
+        loaded,
+        disclosure,
+        vault,
+        gateway.clone(),
+    )
+    .await?;
+    let reload_signal = ReloadSignal::register();
+
     let mcp_stop = CancellationToken::new();
     let service = StreamableHttpService::new(
         {
@@ -54,13 +63,23 @@ pub(crate) async fn run(
             .with_legacy_session_mode(false),
     );
 
+    let mcp =
+        axum::Router::new()
+            .nest_service("/mcp", service)
+            .layer(middleware::from_fn_with_state(
+                reloader.clone(),
+                sync_before_mcp,
+            ));
     let router = axum::Router::new()
-        .nest_service("/mcp", service)
+        .merge(mcp)
         .route("/health", axum::routing::get(|| async { "ok" }))
         .layer(middleware::from_fn_with_state(token, authorize));
 
-    let listener = bind(config.listen).await?;
+    let listener = bind(listen).await?;
     tracing::info!(address = %listener.local_addr()?, "relay listening");
+
+    let watch_stop = CancellationToken::new();
+    let watcher = tokio::spawn(reloader.watch(watch_stop.child_token(), reload_signal));
 
     let http_stop = CancellationToken::new();
     let stopped = http_stop.clone();
@@ -83,10 +102,21 @@ pub(crate) async fn run(
         }
     };
 
+    watch_stop.cancel();
+    let _ = watcher.await;
     mcp_stop.cancel();
     gateway.close().await;
 
     result.context("serve HTTP")
+}
+
+async fn sync_before_mcp(
+    State(reloader): State<Reloader>,
+    request: Request,
+    next: Next,
+) -> Response {
+    reloader.sync().await;
+    next.run(request).await
 }
 
 async fn bind(addr: std::net::SocketAddr) -> Result<tokio::net::TcpListener> {

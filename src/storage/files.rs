@@ -182,8 +182,7 @@ async fn sweep(dir: &Path, prefix: &str) {
     }
 }
 
-pub(crate) async fn read_private(path: &Path) -> Result<Vec<u8>> {
-    let metadata = tokio::fs::symlink_metadata(path).await?;
+fn validate_private_metadata(metadata: &std::fs::Metadata) -> Result<()> {
     if !metadata.is_file() {
         bail!("credential must be a regular file");
     }
@@ -201,7 +200,29 @@ pub(crate) async fn read_private(path: &Path) -> Result<Vec<u8>> {
         bail!("credential file is too large");
     }
 
+    Ok(())
+}
+
+pub(crate) async fn read_private(path: &Path) -> Result<Vec<u8>> {
+    let metadata = tokio::fs::symlink_metadata(path).await?;
+    validate_private_metadata(&metadata)?;
+
     Ok(tokio::fs::read(path).await?)
+}
+
+pub(crate) async fn read_private_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
+    let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    validate_private_metadata(&metadata)?;
+
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +238,16 @@ mod tests {
         write_private(&path, b"second").await.unwrap();
 
         assert_eq!(read_private(&path).await.unwrap(), b"second");
+        assert_eq!(
+            read_private_if_exists(&path).await.unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+        assert!(
+            read_private_if_exists(&directory.path().join("missing"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             std::fs::read_dir(directory.path().join("nested"))
                 .unwrap()

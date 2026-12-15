@@ -126,7 +126,9 @@ pub(super) async fn collect<T: Item>(
     let mut fetches = tokio::task::JoinSet::new();
     for Target { name, connection } in entries {
         let vault = vault.clone();
+        let in_flight = connection.track();
         fetches.spawn(async move {
+            let _in_flight = in_flight;
             let fetched = tokio::time::timeout(limit, async {
                 let peer = connection.peer(&vault, &name).await?;
                 T::fetch(peer).await

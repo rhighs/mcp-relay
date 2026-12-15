@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
+
+use super::{Fingerprint, SelfWrites};
 
 const MAGIC: &[u8] = b"MCPV1";
 
@@ -81,19 +84,37 @@ impl EncryptedVault {
         crate::config::valid_name(name)?;
 
         let path = self.directory.join(format!("{name}.enc"));
-        if !tokio::fs::try_exists(&path).await? {
+        let Some(bytes) = crate::storage::read_private_if_exists(&path).await? else {
             return Ok(None);
-        }
-
-        let bytes = crate::storage::read_private(&path).await?;
+        };
         Ok(Some(Zeroizing::new(self.decrypt(&bytes, binding)?)))
     }
 
-    pub(super) async fn write(&self, name: &str, binding: &str, plaintext: &[u8]) -> Result<()> {
+    pub(super) async fn write(
+        &self,
+        name: &str,
+        binding: &str,
+        plaintext: &[u8],
+        self_writes: Option<&SelfWrites>,
+    ) -> Result<()> {
         crate::config::valid_name(name)?;
 
         let encrypted = self.encrypt(plaintext, binding)?;
-        crate::storage::write_private(&self.directory.join(format!("{name}.enc")), &encrypted).await
+        let fingerprint = super::sha256(&encrypted);
+        if let Some(tracker) = self_writes {
+            tracker.record(name, fingerprint);
+        }
+        if let Err(error) =
+            crate::storage::write_private(&self.directory.join(format!("{name}.enc")), &encrypted)
+                .await
+        {
+            if let Some(tracker) = self_writes {
+                tracker.forget(name, &fingerprint);
+            }
+            return Err(error);
+        }
+
+        Ok(())
     }
 
     pub(super) async fn remove(&self, name: &str) -> Result<()> {
@@ -104,6 +125,22 @@ impl EncryptedVault {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(super) async fn fingerprints(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, Fingerprint>> {
+        let mut result = BTreeMap::new();
+        for name in names {
+            crate::config::valid_name(name)?;
+            let path = self.directory.join(format!("{name}.enc"));
+            if let Some(bytes) = crate::storage::read_private_if_exists(&path).await? {
+                result.insert(name.clone(), super::sha256(&bytes));
+            }
+        }
+
+        Ok(result)
     }
 
     fn encrypt(&self, plaintext: &[u8], binding: &str) -> Result<Vec<u8>> {
@@ -284,7 +321,7 @@ mod tests {
             .await
             .unwrap();
         vault
-            .write("test", "url", b"very-secret-token")
+            .write("test", "url", b"very-secret-token", None)
             .await
             .unwrap();
 

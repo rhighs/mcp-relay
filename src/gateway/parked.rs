@@ -30,6 +30,19 @@ pub(super) enum Key {
     Resource(String),
 }
 
+impl Key {
+    pub(super) fn belongs_to(&self, upstream: &str) -> bool {
+        match self {
+            Self::Tool(name) | Self::Prompt(name) => {
+                crate::naming::split_name(name).is_ok_and(|(owner, _)| owner == upstream)
+            }
+            Self::Resource(uri) => {
+                crate::naming::parse_resource(uri).is_ok_and(|(owner, _)| owner == upstream)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum Step {
     Ask(Ask),
@@ -50,6 +63,13 @@ struct Entry {
     reply: oneshot::Sender<ElicitResult>,
 }
 
+#[derive(Debug)]
+struct ParkedState {
+    entries: HashMap<String, Entry>,
+    capacity: usize,
+    timeout: Duration,
+}
+
 #[must_use]
 #[derive(Debug)]
 pub(super) struct Evict {
@@ -68,32 +88,56 @@ impl Drop for Evict {
         self.done.cancel();
         self.parked
             .lock()
+            .entries
             .retain(|_, entry| !entry.call.done.is_cancelled());
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct Parked {
-    entries: Arc<Mutex<HashMap<String, Entry>>>,
-    capacity: usize,
-    timeout: Duration,
+    state: Arc<Mutex<ParkedState>>,
 }
 
 impl Parked {
     pub(super) fn new(capacity: usize, timeout: Duration) -> Self {
         Self {
-            entries: Arc::new(Mutex::new(HashMap::new())),
-            capacity,
-            timeout,
+            state: Arc::new(Mutex::new(ParkedState {
+                entries: HashMap::new(),
+                capacity,
+                timeout,
+            })),
         }
     }
 
     pub(super) fn timeout(&self) -> Duration {
-        self.timeout
+        self.lock().timeout
+    }
+
+    pub(super) fn reconfigure(&self, capacity: usize, timeout: Duration) {
+        let mut state = self.lock();
+        state.capacity = capacity;
+        state.timeout = timeout;
+        sweep(&mut state);
+    }
+
+    pub(super) fn evict_upstream(&self, upstream: &str) {
+        let mut state = self.lock();
+        state.entries.retain(|_, entry| {
+            if entry.call.key.belongs_to(upstream) {
+                entry.call.done.cancel();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub(super) fn clear(&self) {
-        self.lock().clear();
+        let mut state = self.lock();
+        for entry in state.entries.values() {
+            entry.call.done.cancel();
+        }
+        state.entries.clear();
     }
 
     pub(super) async fn resume(
@@ -124,7 +168,7 @@ impl Parked {
         meta: &RequestMetaObject,
         surface: Surface,
     ) -> Result<ServerResult> {
-        let remaining = self.timeout.saturating_sub(call.created.elapsed());
+        let remaining = self.timeout().saturating_sub(call.created.elapsed());
 
         match tokio::time::timeout(remaining, call.steps.recv()).await? {
             Some(Step::Done(Ok(result))) => Ok(result),
@@ -149,52 +193,54 @@ impl Parked {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, ParkedState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sweep(&self, entries: &mut HashMap<String, Entry>) {
-        entries.retain(|_, entry| {
-            !entry.reply.is_closed()
-                && !entry.call.done.is_cancelled()
-                && entry.call.created.elapsed() < self.timeout
-        });
-    }
-
-    fn insert(
+    pub(super) fn insert(
         &self,
         call: Call,
         reply: oneshot::Sender<ElicitResult>,
     ) -> Result<String, ErrorData> {
-        let mut entries = self.lock();
-        self.sweep(&mut entries);
+        let mut state = self.lock();
+        sweep(&mut state);
 
         if call.done.is_cancelled() {
             return Err(expired());
         }
-        if entries.len() >= self.capacity {
+        if state.entries.len() >= state.capacity {
             return Err(Relay::Busy.error("relay is busy; retry later"));
         }
 
-        let state = random_state()?;
-        entries.insert(state.clone(), Entry { call, reply });
+        let token = random_state()?;
+        state.entries.insert(token.clone(), Entry { call, reply });
 
-        Ok(state)
+        Ok(token)
     }
 
-    fn claim(&self, state: &str, key: &Key) -> Result<Entry, ErrorData> {
-        let mut entries = self.lock();
-        self.sweep(&mut entries);
+    fn claim(&self, token: &str, key: &Key) -> Result<Entry, ErrorData> {
+        let mut state = self.lock();
+        sweep(&mut state);
 
-        if !entries
-            .get(state)
+        if !state
+            .entries
+            .get(token)
             .is_some_and(|entry| &entry.call.key == key)
         {
             return Err(expired());
         }
 
-        entries.remove(state).ok_or_else(expired)
+        state.entries.remove(token).ok_or_else(expired)
     }
+}
+
+fn sweep(state: &mut ParkedState) {
+    let timeout = state.timeout;
+    state.entries.retain(|_, entry| {
+        !entry.reply.is_closed()
+            && !entry.call.done.is_cancelled()
+            && entry.call.created.elapsed() < timeout
+    });
 }
 
 fn expired() -> ErrorData {
@@ -316,5 +362,46 @@ mod tests {
         let (late_call, _late_tx) = call_for(Key::Tool("s__a".into()), done);
         let late = parked.insert(late_call, late_reply).unwrap_err();
         assert_eq!(late.data.unwrap()["relay"], "expired");
+    }
+
+    #[test]
+    fn reconfigure_and_evict_upstream_update_limits_and_scope_evictions() {
+        assert!(Key::Tool("alpha__echo".into()).belongs_to("alpha"));
+        assert!(!Key::Tool("alpha__echo".into()).belongs_to("alp"));
+        assert!(Key::Prompt("alpha__greet".into()).belongs_to("alpha"));
+        assert!(
+            Key::Resource(crate::naming::resource_uri("alpha", "file:///doc")).belongs_to("alpha")
+        );
+        assert!(
+            !Key::Resource(crate::naming::resource_uri("beta", "file:///doc")).belongs_to("alpha")
+        );
+
+        let parked = Parked::new(1, Duration::from_secs(60));
+        let (reply_a, mut rx_a) = oneshot::channel();
+        let (call_a, _tx_a) = call_for(Key::Tool("alpha__a".into()), CancellationToken::new());
+        let state_a = parked.insert(call_a, reply_a).unwrap();
+
+        parked.reconfigure(2, Duration::from_secs(30));
+        assert_eq!(parked.timeout(), Duration::from_secs(30));
+
+        let (reply_b, mut rx_b) = oneshot::channel();
+        let (call_b, _tx_b) = call_for(Key::Tool("beta__b".into()), CancellationToken::new());
+        let state_b = parked.insert(call_b, reply_b).unwrap();
+
+        parked.evict_upstream("alpha");
+        assert!(matches!(
+            rx_a.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            rx_b.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            parked
+                .claim(&state_a, &Key::Tool("alpha__a".into()))
+                .is_err()
+        );
+        assert!(parked.claim(&state_b, &Key::Tool("beta__b".into())).is_ok());
     }
 }
