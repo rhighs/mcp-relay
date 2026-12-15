@@ -82,12 +82,17 @@ impl EncryptedVault {
         binding: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>> {
         crate::config::valid_name(name)?;
+        self.read_path(&self.primary_path(name), binding).await
+    }
 
-        let path = self.directory.join(format!("{name}.enc"));
-        let Some(bytes) = crate::storage::read_private_if_exists(&path).await? else {
-            return Ok(None);
-        };
-        Ok(Some(Zeroizing::new(self.decrypt(&bytes, binding)?)))
+    pub(super) async fn read_headers(
+        &self,
+        name: &str,
+        binding: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        crate::config::valid_name(name)?;
+        self.read_path(&self.headers_path(name), &headers_binding(binding))
+            .await
     }
 
     pub(super) async fn write(
@@ -105,8 +110,7 @@ impl EncryptedVault {
             tracker.record(name, fingerprint);
         }
         if let Err(error) =
-            crate::storage::write_private(&self.directory.join(format!("{name}.enc")), &encrypted)
-                .await
+            crate::storage::write_private(&self.primary_path(name), &encrypted).await
         {
             if let Some(tracker) = self_writes {
                 tracker.forget(name, &fingerprint);
@@ -117,24 +121,45 @@ impl EncryptedVault {
         Ok(())
     }
 
-    pub(super) async fn remove(&self, name: &str) -> Result<()> {
+    pub(super) async fn write_headers(
+        &self,
+        name: &str,
+        binding: &str,
+        plaintext: &[u8],
+    ) -> Result<()> {
         crate::config::valid_name(name)?;
 
-        match tokio::fs::remove_file(self.directory.join(format!("{name}.enc"))).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        let encrypted = self.encrypt(plaintext, &headers_binding(binding))?;
+        crate::storage::write_private(&self.headers_path(name), &encrypted).await
+    }
+
+    pub(super) async fn remove_primary(&self, name: &str) -> Result<()> {
+        crate::config::valid_name(name)?;
+        remove_if_exists(&self.primary_path(name)).await
+    }
+
+    pub(super) async fn remove(&self, name: &str) -> Result<()> {
+        crate::config::valid_name(name)?;
+        remove_if_exists(&self.primary_path(name)).await?;
+        remove_if_exists(&self.headers_path(name)).await
     }
 
     pub(super) async fn fingerprints(&self, names: &BTreeSet<String>) -> Result<Fingerprints> {
         let mut result = Fingerprints::default();
         for name in names {
             crate::config::valid_name(name)?;
-            let path = self.directory.join(format!("{name}.enc"));
-            match crate::storage::read_private_if_exists(&path).await {
+            match crate::storage::read_private_if_exists(&self.primary_path(name)).await {
                 Ok(Some(bytes)) => {
                     result.entries.insert(name.clone(), super::sha256(&bytes));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    result.unreadable.insert(name.clone());
+                }
+            }
+            match crate::storage::read_private_if_exists(&self.headers_path(name)).await {
+                Ok(Some(bytes)) => {
+                    result.headers.insert(name.clone(), super::sha256(&bytes));
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -144,6 +169,21 @@ impl EncryptedVault {
         }
 
         Ok(result)
+    }
+
+    fn primary_path(&self, name: &str) -> PathBuf {
+        self.directory.join(format!("{name}.enc"))
+    }
+
+    fn headers_path(&self, name: &str) -> PathBuf {
+        self.directory.join(format!("{name}.headers.enc"))
+    }
+
+    async fn read_path(&self, path: &Path, binding: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(bytes) = crate::storage::read_private_if_exists(path).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Zeroizing::new(self.decrypt(&bytes, binding)?)))
     }
 
     fn encrypt(&self, plaintext: &[u8], binding: &str) -> Result<Vec<u8>> {
@@ -188,6 +228,18 @@ impl EncryptedVault {
                     "vault authentication failed: wrong key, changed upstream configuration, or tampered entry"
                 )
             })
+    }
+}
+
+fn headers_binding(binding: &str) -> String {
+    format!("{binding}|headers")
+}
+
+async fn remove_if_exists(path: &Path) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -371,48 +423,5 @@ mod tests {
         std::fs::write(vault.join("name.enc"), b"").unwrap();
         let error = refuse_key_for_existing_entries("/home", &vault).unwrap_err();
         assert!(error.to_string().contains("--home spelling"));
-    }
-
-    #[tokio::test]
-    async fn fingerprints_isolates_unreadable_entries_from_healthy_upstreams() {
-        let directory = tempfile::tempdir().unwrap();
-        let key_path = directory.path().join("key");
-        keygen(&key_path).await.unwrap();
-
-        let vault = EncryptedVault::open(directory.path(), Some(&key_path))
-            .await
-            .unwrap();
-        vault
-            .write("beta", "beta|b", b"tok-beta", None)
-            .await
-            .unwrap();
-        std::fs::create_dir(directory.path().join("vault/alpha.enc")).unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            vault
-                .write("gamma", "gamma|b", b"tok-gamma", None)
-                .await
-                .unwrap();
-            std::fs::set_permissions(
-                directory.path().join("vault/gamma.enc"),
-                std::fs::Permissions::from_mode(0o644),
-            )
-            .unwrap();
-        }
-
-        let names = BTreeSet::from(["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]);
-        let result = vault.fingerprints(&names).await.unwrap();
-        assert!(result.entries.contains_key("beta"));
-        assert!(!result.entries.contains_key("alpha"));
-        assert!(result.unreadable.contains("alpha"));
-
-        #[cfg(unix)]
-        {
-            assert!(!result.entries.contains_key("gamma"));
-            assert!(result.unreadable.contains("gamma"));
-        }
     }
 }

@@ -1,3 +1,4 @@
+mod http;
 mod progressive;
 mod set;
 
@@ -8,6 +9,10 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use http::{
+    is_https_or_loopback, merge_headers, validate_header_name, validate_header_value,
+    validate_headers,
+};
 pub(crate) use progressive::{
     DESCRIBE_TOOL, Disclosure, LIST_SERVERS_TOOL, MAX_SEARCH_LIMIT, ProgressiveConfig,
     UpstreamDisclosure, default_true, is_true,
@@ -73,6 +78,8 @@ pub(crate) enum Upstream {
         url: String,
         #[serde(default)]
         auth: Auth,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         enabled: bool,
         #[serde(default, skip_serializing_if = "UpstreamDisclosure::is_inherit")]
@@ -168,14 +175,6 @@ pub(crate) fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn is_https_or_loopback(url: &url::Url) -> bool {
-    let local = url
-        .host_str()
-        .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "[::1]");
-
-    url.scheme() == "https" || (url.scheme() == "http" && local)
-}
-
 impl Config {
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=MAX_CONCURRENCY).contains(&self.concurrency)
@@ -199,20 +198,9 @@ impl Config {
             }
 
             match upstream {
-                Upstream::Http { url, .. } => {
-                    let url = url::Url::parse(url).context("invalid upstream URL")?;
-                    if !url.username().is_empty()
-                        || url.password().is_some()
-                        || url.fragment().is_some()
-                        || url.query().is_some()
-                    {
-                        bail!(
-                            "upstream URLs cannot contain credentials, queries, or fragments; use --auth bearer with mcp-relay auth set, or --auth oauth with mcp-relay auth login"
-                        );
-                    }
-                    if !is_https_or_loopback(&url) {
-                        bail!("upstreams require HTTPS, except loopback HTTP");
-                    }
+                Upstream::Http { url, headers, .. } => {
+                    http::validate_url(url)?;
+                    http::validate_headers(headers)?;
                 }
                 Upstream::Stdio { command, .. } if command.is_empty() => {
                     bail!("command cannot be empty")
@@ -295,12 +283,16 @@ mod tests {
     fn configuration_round_trip_url_policy_and_stable_binding() {
         let mut config = Config::default();
 
-        for url in ["https://mcp.vercel.com", "http://127.0.0.1:3000/mcp"] {
+        for url in [
+            "https://mcp.vercel.com",
+            "http://127.0.0.1:3000/mcp?toolsets=issues&readonly=true",
+        ] {
             config.upstreams.insert(
                 "test".into(),
                 Upstream::Http {
                     url: url.into(),
                     auth: Auth::None,
+                    headers: BTreeMap::from([("X-Tenant".into(), "acme".into())]),
                     enabled: true,
                     disclosure: UpstreamDisclosure::Inherit,
                 },
@@ -313,18 +305,21 @@ mod tests {
         let enabled_flat = Upstream::Http {
             url: "https://mcp.vercel.com".into(),
             auth: Auth::Oauth,
+            headers: BTreeMap::new(),
             enabled: true,
             disclosure: UpstreamDisclosure::Flat,
         };
         let disabled_prog = Upstream::Http {
             url: "https://mcp.vercel.com".into(),
             auth: Auth::Oauth,
+            headers: BTreeMap::from([("X-Tenant".into(), "acme".into())]),
             enabled: false,
             disclosure: UpstreamDisclosure::Progressive,
         };
         let as_bearer = Upstream::Http {
             url: "https://mcp.vercel.com".into(),
             auth: Auth::Bearer,
+            headers: BTreeMap::new(),
             enabled: true,
             disclosure: UpstreamDisclosure::Flat,
         };
@@ -342,18 +337,32 @@ mod tests {
             "https://user:pass@example.com",
             "file:///tmp/mcp",
             "https://example.com?key=secret",
+            "https://example.com/mcp#frag",
         ] {
             config.upstreams.insert(
                 "test".into(),
                 Upstream::Http {
                     url: url.into(),
                     auth: Auth::None,
+                    headers: BTreeMap::new(),
                     enabled: true,
                     disclosure: UpstreamDisclosure::Inherit,
                 },
             );
             assert!(config.validate().is_err(), "accepted {url}");
         }
+
+        config.upstreams.insert(
+            "test".into(),
+            Upstream::Http {
+                url: "https://mcp.vercel.com".into(),
+                auth: Auth::None,
+                headers: BTreeMap::from([("Authorization".into(), "Bearer nope".into())]),
+                enabled: true,
+                disclosure: UpstreamDisclosure::Inherit,
+            },
+        );
+        assert!(config.validate().is_err());
     }
 
     #[test]

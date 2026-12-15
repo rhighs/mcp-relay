@@ -5,7 +5,7 @@ mod progress;
 mod stdio;
 
 pub(crate) use connect::{
-    CONNECT_TIMEOUT, client_config, connect, lifecycle, probe_oauth_challenge,
+    CONNECT_TIMEOUT, client_config, connect, lifecycle, load_http_headers, probe_oauth_challenge,
 };
 pub(crate) use connection::{Connection, Connections, InFlightGuard};
 pub(crate) use inbox::{ActiveGuard, Ask, supports_elicitation};

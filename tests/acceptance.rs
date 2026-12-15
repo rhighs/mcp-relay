@@ -21,6 +21,9 @@ mod gateway_errors;
 #[path = "acceptance/hot_reload.rs"]
 mod hot_reload;
 
+#[path = "acceptance/http_compat.rs"]
+mod http_compat;
+
 #[path = "acceptance/legacy_elicitation.rs"]
 mod legacy_elicitation;
 
@@ -35,6 +38,9 @@ mod no_vault;
 
 #[path = "acceptance/oauth.rs"]
 mod oauth;
+
+#[path = "acceptance/oauth_confidential.rs"]
+mod oauth_confidential;
 
 #[path = "acceptance/progressive.rs"]
 mod progressive;

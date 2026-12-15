@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use rmcp::model::{CallToolRequestParams, JsonObject, RequestMetaObject};
@@ -17,6 +18,7 @@ fn http_upstream(url: &str, status: Status) -> Upstream {
     Upstream::Http {
         url: url.into(),
         auth: Auth::Bearer,
+        headers: BTreeMap::new(),
         enabled: matches!(status, Status::Enabled),
         disclosure: UpstreamDisclosure::Inherit,
     }

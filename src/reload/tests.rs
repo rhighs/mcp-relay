@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::config::{Auth, Upstream, UpstreamDisclosure};
 use crate::vault::{CREDENTIALS_FILE, keygen};
@@ -6,6 +8,7 @@ fn http_upstream(url: &str, auth: Auth) -> Upstream {
     Upstream::Http {
         url: url.into(),
         auth,
+        headers: BTreeMap::new(),
         enabled: true,
         disclosure: UpstreamDisclosure::Inherit,
     }

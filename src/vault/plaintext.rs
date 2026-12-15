@@ -52,24 +52,19 @@ impl PlaintextStore {
 
     pub(super) async fn read_json(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         crate::config::valid_name(name)?;
+        self.read_object(name, "credential").await
+    }
 
-        let entries = self.load_entries().await?;
-        let Some(value) = entries.get(name) else {
-            return Ok(None);
-        };
-
-        match value {
-            Value::Object(_) => Ok(Some(Zeroizing::new(serde_json::to_vec(value)?))),
-            _ => bail!("expected JSON object credential for {name} in {CREDENTIALS_FILE}"),
-        }
+    pub(super) async fn read_headers(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        crate::config::valid_name(name)?;
+        self.read_object(&headers_key(name), "secret headers").await
     }
 
     pub(super) async fn write_string(&self, name: &str, plaintext: &[u8]) -> Result<()> {
         crate::config::valid_name(name)?;
 
         let text = std::str::from_utf8(plaintext).context("credential must be valid UTF-8")?;
-        self.update_entry(name, Some(Value::String(text.to_owned())))
-            .await
+        self.set_entry(name, Value::String(text.to_owned())).await
     }
 
     pub(super) async fn write_json(
@@ -88,7 +83,7 @@ impl PlaintextStore {
         if let Some(tracker) = self_writes {
             tracker.record(name, fingerprint);
         }
-        if let Err(error) = self.update_entry(name, Some(value.clone())).await {
+        if let Err(error) = self.set_entry(name, value.clone()).await {
             if let Some(tracker) = self_writes {
                 tracker.forget(name, &fingerprint);
             }
@@ -98,10 +93,23 @@ impl PlaintextStore {
         Ok(())
     }
 
+    pub(super) async fn write_headers(&self, name: &str, value: &Value) -> Result<()> {
+        crate::config::valid_name(name)?;
+        if !value.is_object() {
+            bail!("secret headers for {name} must be a JSON object");
+        }
+        self.set_entry(&headers_key(name), value.clone()).await
+    }
+
+    pub(super) async fn remove_primary(&self, name: &str) -> Result<()> {
+        crate::config::valid_name(name)?;
+        self.remove_keys(&[name]).await
+    }
+
     pub(super) async fn remove(&self, name: &str) -> Result<()> {
         crate::config::valid_name(name)?;
-
-        self.update_entry(name, None).await
+        let headers = headers_key(name);
+        self.remove_keys(&[name, headers.as_str()]).await
     }
 
     pub(super) async fn fingerprints(&self, names: &BTreeSet<String>) -> Result<Fingerprints> {
@@ -118,8 +126,8 @@ impl PlaintextStore {
             Ok(None) => return Ok(Fingerprints::default()),
             Err(_) => {
                 return Ok(Fingerprints {
-                    entries: BTreeMap::new(),
                     unreadable: names.clone(),
+                    ..Fingerprints::default()
                 });
             }
         };
@@ -130,6 +138,11 @@ impl PlaintextStore {
             if let Some(value) = entries.get(name) {
                 result
                     .entries
+                    .insert(name.clone(), fingerprint_value(value)?);
+            }
+            if let Some(value) = entries.get(&headers_key(name)) {
+                result
+                    .headers
                     .insert(name.clone(), fingerprint_value(value)?);
             }
         }
@@ -150,27 +163,60 @@ impl PlaintextStore {
         parse_entries(&bytes)
     }
 
-    async fn update_entry(&self, name: &str, value: Option<Value>) -> Result<()> {
+    async fn read_object(
+        &self,
+        key: &str,
+        kind: &'static str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let entries = self.load_entries().await?;
+        let Some(value) = entries.get(key) else {
+            return Ok(None);
+        };
+
+        match value {
+            Value::Object(_) => Ok(Some(Zeroizing::new(serde_json::to_vec(value)?))),
+            _ => bail!("expected JSON object {kind} for {key} in {CREDENTIALS_FILE}"),
+        }
+    }
+
+    async fn set_entry(&self, key: &str, value: Value) -> Result<()> {
         let _guard =
             crate::storage::lock(&self.home.join(CREDENTIALS_LOCK), crate::storage::LOCK_WAIT)
                 .await?;
 
         let mut entries = self.load_entries().await?;
-        match value {
-            Some(value) => {
-                entries.insert(name.to_owned(), value);
-            }
-            None => {
-                if entries.remove(name).is_none() {
-                    return Ok(());
-                }
+        entries.insert(key.to_owned(), value);
+        self.write_entries(&entries).await
+    }
+
+    async fn remove_keys(&self, keys: &[&str]) -> Result<()> {
+        let _guard =
+            crate::storage::lock(&self.home.join(CREDENTIALS_LOCK), crate::storage::LOCK_WAIT)
+                .await?;
+
+        let mut entries = self.load_entries().await?;
+        let mut changed = false;
+        for key in keys {
+            if entries.remove(*key).is_some() {
+                changed = true;
             }
         }
+        if !changed {
+            return Ok(());
+        }
 
+        self.write_entries(&entries).await
+    }
+
+    async fn write_entries(&self, entries: &BTreeMap<String, Value>) -> Result<()> {
         let mut serialized = Zeroizing::new(serde_json::to_vec_pretty(&entries)?);
         serialized.push(b'\n');
         crate::storage::write_private(&self.path(), &serialized).await
     }
+}
+
+fn headers_key(name: &str) -> String {
+    format!("{name}.headers")
 }
 
 fn parse_entries(bytes: &[u8]) -> Result<BTreeMap<String, Value>> {

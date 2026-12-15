@@ -1,5 +1,7 @@
 mod encrypted;
 mod plaintext;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -20,6 +22,7 @@ pub(crate) type Fingerprint = [u8; 32];
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Fingerprints {
     pub(crate) entries: BTreeMap<String, Fingerprint>,
+    pub(crate) headers: BTreeMap<String, Fingerprint>,
     pub(crate) unreadable: BTreeSet<String>,
 }
 
@@ -31,7 +34,7 @@ enum FingerprintState {
 }
 
 impl Fingerprints {
-    fn state(&self, name: &str) -> FingerprintState {
+    fn primary_state(&self, name: &str) -> FingerprintState {
         if let Some(fingerprint) = self.entries.get(name) {
             FingerprintState::Present(*fingerprint)
         } else if self.unreadable.contains(name) {
@@ -41,13 +44,23 @@ impl Fingerprints {
         }
     }
 
-    pub(crate) fn invalidated(&self, next: &Self, name: &str, vault: &Vault) -> bool {
-        let old = self.state(name);
-        let new = next.state(name);
-        if old == new {
-            return false;
+    fn headers_state(&self, name: &str) -> FingerprintState {
+        if let Some(fingerprint) = self.headers.get(name) {
+            FingerprintState::Present(*fingerprint)
+        } else if self.unreadable.contains(name) {
+            FingerprintState::Unreadable
+        } else {
+            FingerprintState::Missing
         }
-        !matches!(new, FingerprintState::Present(fp) if vault.consume_self_write(name, &fp))
+    }
+
+    pub(crate) fn invalidated(&self, next: &Self, name: &str, vault: &Vault) -> bool {
+        let old_primary = self.primary_state(name);
+        let new_primary = next.primary_state(name);
+        let primary_changed = old_primary != new_primary
+            && !matches!(new_primary, FingerprintState::Present(fp) if vault.consume_self_write(name, &fp));
+        let headers_changed = self.headers_state(name) != next.headers_state(name);
+        primary_changed || headers_changed
     }
 }
 
@@ -180,6 +193,23 @@ impl Vault {
         }
     }
 
+    pub(crate) async fn read_headers(
+        &self,
+        name: &str,
+        binding: &str,
+    ) -> Result<Option<BTreeMap<String, String>>> {
+        let bytes = match &self.backend {
+            Backend::Encrypted(vault) => vault.read_headers(name, binding).await?,
+            Backend::Plaintext(store) => store.read_headers(name).await?,
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let headers: BTreeMap<String, String> = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid secret headers for {name}"))?;
+        Ok(Some(headers))
+    }
+
     pub(crate) async fn write(&self, name: &str, binding: &str, plaintext: &[u8]) -> Result<()> {
         match &self.backend {
             Backend::Encrypted(vault) => vault.write(name, binding, plaintext, None).await,
@@ -203,6 +233,30 @@ impl Vault {
             Backend::Plaintext(store) => {
                 store.write_json(name, value, Some(&self.self_writes)).await
             }
+        }
+    }
+
+    pub(crate) async fn write_headers(
+        &self,
+        name: &str,
+        binding: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let value = serde_json::to_value(headers)?;
+        match &self.backend {
+            Backend::Encrypted(vault) => {
+                let bytes = Zeroizing::new(serde_json::to_vec(&value)?);
+                vault.write_headers(name, binding, &bytes).await
+            }
+            Backend::Plaintext(store) => store.write_headers(name, &value).await,
+        }
+    }
+
+    pub(crate) async fn remove_primary(&self, name: &str) -> Result<()> {
+        self.self_writes.clear(name);
+        match &self.backend {
+            Backend::Encrypted(vault) => vault.remove_primary(name).await,
+            Backend::Plaintext(store) => store.remove_primary(name).await,
         }
     }
 
@@ -240,91 +294,17 @@ const _: fn() = || {
              binding: &str,
              data: &[u8],
              value: &serde_json::Value,
+             headers: &BTreeMap<String, String>,
              names: &BTreeSet<String>| {
         assert_future_send(vault.lock(name, Duration::ZERO));
         assert_future_send(vault.read_string(name, binding));
         assert_future_send(vault.read_json(name, binding));
+        assert_future_send(vault.read_headers(name, binding));
         assert_future_send(vault.write(name, binding, data));
         assert_future_send(vault.write_json(name, binding, value));
+        assert_future_send(vault.write_headers(name, binding, headers));
+        assert_future_send(vault.remove_primary(name));
         assert_future_send(vault.remove(name));
         assert_future_send(vault.fingerprints(names));
     };
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn file_storage_rejects_vault_key_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = directory.path().join("key");
-
-        let error = Vault::open(directory.path(), Credentials::File, Some(&key))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("--vault-key-file"));
-    }
-
-    #[tokio::test]
-    async fn fingerprints_and_self_writes_track_per_upstream_changes_in_both_backends() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = directory.path().join("key");
-        keygen(&key).await.unwrap();
-
-        let file_dir = directory.path().join("file");
-        let enc_dir = directory.path().join("enc");
-        for (home, storage, key_file) in [
-            (file_dir.as_path(), Credentials::File, None),
-            (enc_dir.as_path(), Credentials::Vault, Some(key.as_path())),
-        ] {
-            let daemon = Vault::open(home, storage, key_file).await.unwrap();
-            let external = Vault::open(home, storage, key_file).await.unwrap();
-            let names = BTreeSet::from(["alpha".to_owned(), "beta".to_owned()]);
-
-            let empty = daemon.fingerprints(&names).await.unwrap();
-            assert!(empty.entries.is_empty() && empty.unreadable.is_empty());
-
-            external.write("alpha", "alpha|b", b"tok-1").await.unwrap();
-            external.write("beta", "beta|b", b"tok-beta").await.unwrap();
-            let first = daemon.fingerprints(&names).await.unwrap();
-            assert_eq!(first.entries.len(), 2);
-            assert!(first.unreadable.is_empty());
-            assert!(!daemon.consume_self_write("alpha", &first.entries["alpha"]));
-
-            external.write("alpha", "alpha|b", b"tok-2").await.unwrap();
-            let rotated = daemon.fingerprints(&names).await.unwrap();
-            assert_ne!(rotated.entries["alpha"], first.entries["alpha"]);
-            assert_eq!(rotated.entries["beta"], first.entries["beta"]);
-
-            daemon
-                .write_json(
-                    "alpha",
-                    "alpha|b",
-                    &serde_json::json!({"access_token": "refreshed"}),
-                )
-                .await
-                .unwrap();
-            let refreshed = daemon.fingerprints(&names).await.unwrap();
-            assert_ne!(refreshed.entries["alpha"], rotated.entries["alpha"]);
-            assert!(daemon.consume_self_write("alpha", &refreshed.entries["alpha"]));
-            assert!(!daemon.consume_self_write("alpha", &refreshed.entries["alpha"]));
-
-            daemon
-                .write_json(
-                    "alpha",
-                    "alpha|b",
-                    &serde_json::json!({"access_token": "pending"}),
-                )
-                .await
-                .unwrap();
-            let before_remove = daemon.fingerprints(&names).await.unwrap();
-            daemon.remove("alpha").await.unwrap();
-            assert!(!daemon.consume_self_write("alpha", &before_remove.entries["alpha"]));
-
-            let after_remove = daemon.fingerprints(&names).await.unwrap();
-            assert!(!after_remove.entries.contains_key("alpha"));
-            assert_eq!(after_remove.entries["beta"], first.entries["beta"]);
-        }
-    }
-}

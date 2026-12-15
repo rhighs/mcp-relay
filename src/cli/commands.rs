@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -117,6 +118,7 @@ pub(super) async fn add(
                 AuthMode::Bearer => Auth::Bearer,
                 AuthMode::Oauth => Auth::Oauth,
             },
+            headers: BTreeMap::new(),
             enabled: true,
             disclosure: UpstreamDisclosure::Inherit,
         },

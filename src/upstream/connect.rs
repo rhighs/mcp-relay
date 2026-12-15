@@ -1,13 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{
     ClientCapabilities, ClientConfig, ElicitationCapability, ErrorCode, FormElicitationCapability,
     Implementation, ProtocolVersion, UrlElicitationCapability,
 };
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService};
-use rmcp::transport::auth::{AuthClient, AuthorizationManager, CredentialStore};
+use rmcp::transport::auth::{AuthClient, AuthorizationManager, OAuthClientConfig};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{IntoTransport, StreamableHttpClientTransport};
 use rmcp::{ClientLifecycleMode, ClientServiceExt};
@@ -15,7 +16,7 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use super::inbox::UpstreamClient;
 use super::stdio::spawn_stdio;
 use crate::config::{Auth, Upstream};
-use crate::storage::OAuthStore;
+use crate::storage::{LoadedOAuth, OAuthStore};
 use crate::vault::Vault;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -24,18 +25,33 @@ const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) async fn probe_oauth_challenge(http: &reqwest::Client, url: &str) -> Option<String> {
-    let response = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        http.post(url)
-            .header("accept", "application/json, text/event-stream")
-            .header("content-type", "application/json")
-            .body("{}")
-            .send(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+pub(crate) async fn load_http_headers(
+    config_headers: &BTreeMap<String, String>,
+    vault: &Vault,
+    name: &str,
+    binding: &str,
+) -> Result<HashMap<HeaderName, HeaderValue>> {
+    let secret_headers = vault.read_headers(name, binding).await?.unwrap_or_default();
+    crate::config::merge_headers(config_headers, &secret_headers)
+}
+
+pub(crate) async fn probe_oauth_challenge(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &HashMap<HeaderName, HeaderValue>,
+) -> Option<String> {
+    let mut request = http
+        .post(url)
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+
+    let response = tokio::time::timeout(PROBE_TIMEOUT, request.body("{}").send())
+        .await
+        .ok()?
+        .ok()?;
 
     if response.status() != reqwest::StatusCode::UNAUTHORIZED {
         return None;
@@ -107,21 +123,23 @@ pub(crate) async fn connect<S: Handler>(
 
             serve(handler, || spawn_stdio(command, args, &variables)).await
         }
-        Upstream::Http { url, auth, .. } => {
+        Upstream::Http {
+            url, auth, headers, ..
+        } => {
+            let binding = config.binding(name)?;
+            let custom_headers = load_http_headers(headers, vault, name, &binding).await?;
             let http = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?;
             let mut transport = StreamableHttpClientTransportConfig::with_uri(url.clone());
+            if !custom_headers.is_empty() {
+                transport = transport.custom_headers(custom_headers.clone());
+            }
 
             if *auth == Auth::Bearer {
-                let bytes = vault
-                    .read_string(name, &config.binding(name)?)
-                    .await?
-                    .with_context(|| {
-                        format!(
-                            "missing bearer credential for {name}; run mcp-relay auth set {name}"
-                        )
-                    })?;
+                let bytes = vault.read_string(name, &binding).await?.with_context(|| {
+                    format!("missing bearer credential for {name}; run mcp-relay auth set {name}")
+                })?;
                 let token = std::str::from_utf8(&bytes)?.trim();
                 if token.is_empty()
                     || token
@@ -134,20 +152,33 @@ pub(crate) async fn connect<S: Handler>(
             }
 
             if *auth == Auth::Oauth {
-                let store = OAuthStore::new(vault.clone(), name, config.binding(name)?);
-                if store.load().await?.is_none() {
+                let mut store = OAuthStore::new(vault.clone(), name, binding);
+                let Some(LoadedOAuth {
+                    credentials,
+                    client_secret,
+                }) = store.load_stored().await?
+                else {
                     bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
+                };
+                let client_id = credentials.client_id;
+                if let Some(secret) = client_secret.clone() {
+                    store = store.with_client_secret(secret);
                 }
 
                 let mut authorization = AuthorizationManager::new(url).await?;
                 authorization.set_credential_store(store);
-                let challenge = probe_oauth_challenge(&http, url).await;
+                let challenge = probe_oauth_challenge(&http, url, &custom_headers).await;
                 let resolution = authorization
                     .resolve_metadata_from_challenge(challenge.as_deref())
                     .await?;
                 authorization.set_metadata(resolution.metadata);
                 if !authorization.initialize_from_store().await? {
                     bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
+                }
+                if let Some(secret) = client_secret {
+                    authorization.configure_client(
+                        OAuthClientConfig::new(client_id, url).with_client_secret(secret.as_str()),
+                    )?;
                 }
 
                 let client = AuthClient::new(http, authorization);
@@ -254,5 +285,50 @@ mod tests {
         assert!(!fallback_to_legacy(&ClientInitializeError::JsonRpcError(
             rmcp::ErrorData::new(ErrorCode::HEADER_MISMATCH, "header", None)
         )));
+    }
+
+    #[tokio::test]
+    async fn load_http_headers_merges_overrides_marks_sensitive_and_revalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path(), crate::config::Credentials::File, None)
+            .await
+            .unwrap();
+        let binding = "api|binding";
+        let config_headers = BTreeMap::from([
+            ("X-Tenant".to_owned(), "acme".to_owned()),
+            ("X-Shared".to_owned(), "from-config".to_owned()),
+        ]);
+        let secret_headers = BTreeMap::from([
+            ("x-shared".to_owned(), "from-secret".to_owned()),
+            ("X-Api-Key".to_owned(), "secret-val".to_owned()),
+        ]);
+        vault
+            .write_headers("api", binding, &secret_headers)
+            .await
+            .unwrap();
+
+        let merged = load_http_headers(&config_headers, &vault, "api", binding)
+            .await
+            .unwrap();
+        assert_eq!(merged[&HeaderName::from_static("x-tenant")], "acme");
+        assert!(!merged[&HeaderName::from_static("x-tenant")].is_sensitive());
+        assert_eq!(merged[&HeaderName::from_static("x-shared")], "from-secret");
+        assert!(merged[&HeaderName::from_static("x-shared")].is_sensitive());
+        assert_eq!(merged[&HeaderName::from_static("x-api-key")], "secret-val");
+        assert!(merged[&HeaderName::from_static("x-api-key")].is_sensitive());
+
+        vault
+            .write_headers(
+                "api",
+                binding,
+                &BTreeMap::from([("Authorization".to_owned(), "Bearer tampered".to_owned())]),
+            )
+            .await
+            .unwrap();
+        assert!(
+            load_http_headers(&config_headers, &vault, "api", binding)
+                .await
+                .is_err()
+        );
     }
 }
