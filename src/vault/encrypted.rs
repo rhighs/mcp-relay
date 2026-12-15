@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
+
+use super::{Fingerprints, SelfWrites};
 
 const MAGIC: &[u8] = b"MCPV1";
 
@@ -81,19 +84,37 @@ impl EncryptedVault {
         crate::config::valid_name(name)?;
 
         let path = self.directory.join(format!("{name}.enc"));
-        if !tokio::fs::try_exists(&path).await? {
+        let Some(bytes) = crate::storage::read_private_if_exists(&path).await? else {
             return Ok(None);
-        }
-
-        let bytes = crate::storage::read_private(&path).await?;
+        };
         Ok(Some(Zeroizing::new(self.decrypt(&bytes, binding)?)))
     }
 
-    pub(super) async fn write(&self, name: &str, binding: &str, plaintext: &[u8]) -> Result<()> {
+    pub(super) async fn write(
+        &self,
+        name: &str,
+        binding: &str,
+        plaintext: &[u8],
+        self_writes: Option<&SelfWrites>,
+    ) -> Result<()> {
         crate::config::valid_name(name)?;
 
         let encrypted = self.encrypt(plaintext, binding)?;
-        crate::storage::write_private(&self.directory.join(format!("{name}.enc")), &encrypted).await
+        let fingerprint = super::sha256(&encrypted);
+        if let Some(tracker) = self_writes {
+            tracker.record(name, fingerprint);
+        }
+        if let Err(error) =
+            crate::storage::write_private(&self.directory.join(format!("{name}.enc")), &encrypted)
+                .await
+        {
+            if let Some(tracker) = self_writes {
+                tracker.forget(name, &fingerprint);
+            }
+            return Err(error);
+        }
+
+        Ok(())
     }
 
     pub(super) async fn remove(&self, name: &str) -> Result<()> {
@@ -104,6 +125,25 @@ impl EncryptedVault {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(super) async fn fingerprints(&self, names: &BTreeSet<String>) -> Result<Fingerprints> {
+        let mut result = Fingerprints::default();
+        for name in names {
+            crate::config::valid_name(name)?;
+            let path = self.directory.join(format!("{name}.enc"));
+            match crate::storage::read_private_if_exists(&path).await {
+                Ok(Some(bytes)) => {
+                    result.entries.insert(name.clone(), super::sha256(&bytes));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    result.unreadable.insert(name.clone());
+                }
+            }
+        }
+
+        Ok(result)
     }
 
     fn encrypt(&self, plaintext: &[u8], binding: &str) -> Result<Vec<u8>> {
@@ -284,7 +324,7 @@ mod tests {
             .await
             .unwrap();
         vault
-            .write("test", "url", b"very-secret-token")
+            .write("test", "url", b"very-secret-token", None)
             .await
             .unwrap();
 
@@ -331,5 +371,48 @@ mod tests {
         std::fs::write(vault.join("name.enc"), b"").unwrap();
         let error = refuse_key_for_existing_entries("/home", &vault).unwrap_err();
         assert!(error.to_string().contains("--home spelling"));
+    }
+
+    #[tokio::test]
+    async fn fingerprints_isolates_unreadable_entries_from_healthy_upstreams() {
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("key");
+        keygen(&key_path).await.unwrap();
+
+        let vault = EncryptedVault::open(directory.path(), Some(&key_path))
+            .await
+            .unwrap();
+        vault
+            .write("beta", "beta|b", b"tok-beta", None)
+            .await
+            .unwrap();
+        std::fs::create_dir(directory.path().join("vault/alpha.enc")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            vault
+                .write("gamma", "gamma|b", b"tok-gamma", None)
+                .await
+                .unwrap();
+            std::fs::set_permissions(
+                directory.path().join("vault/gamma.enc"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+
+        let names = BTreeSet::from(["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]);
+        let result = vault.fingerprints(&names).await.unwrap();
+        assert!(result.entries.contains_key("beta"));
+        assert!(!result.entries.contains_key("alpha"));
+        assert!(result.unreadable.contains("alpha"));
+
+        #[cfg(unix)]
+        {
+            assert!(!result.entries.contains_key("gamma"));
+            assert!(result.unreadable.contains("gamma"));
+        }
     }
 }

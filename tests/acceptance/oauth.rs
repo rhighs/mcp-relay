@@ -17,7 +17,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use tokio::io::AsyncBufReadExt;
 
-use crate::support::{Fixture, Relay};
+use crate::support::{Fixture, Relay, rpc_error, text_of, tool_call};
 
 #[derive(Clone)]
 struct Provider {
@@ -218,6 +218,73 @@ fn browser() -> PathBuf {
     }
 }
 
+enum CsrfProbe {
+    Skip,
+    Verify,
+}
+
+async fn run_oauth_login(relay: &Relay, provider_base: &str, name: &str, probe: CsrfProbe) {
+    let mut command = tokio::process::Command::from(relay.command());
+    let mut child = command
+        .args(["auth", "login", name])
+        .env("BROWSER", browser())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn auth login");
+
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let authorization_url = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(line) = lines.next_line().await.expect("read line") {
+            if line.starts_with("http://") {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await
+    .expect("auth url timeout");
+    let Some(authorization_url) = authorization_url else {
+        let output = child.wait_with_output().await.expect("wait output");
+        panic!(
+            "OAuth setup failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    if matches!(probe, CsrfProbe::Verify) {
+        let authorization = url::Url::parse(&authorization_url).expect("parse auth url");
+        let query: HashMap<_, _> = authorization.query_pairs().into_owned().collect();
+        let redirect = &query["redirect_uri"];
+        let wrong = format!("{redirect}?code=fixture-code&state=invalid&iss={provider_base}");
+        assert_eq!(
+            reqwest::get(wrong).await.expect("csrf request").status(),
+            400,
+            "CSRF state must be validated before token exchange"
+        );
+    }
+
+    let response = reqwest::get(&authorization_url)
+        .await
+        .expect("auth callback");
+    assert_eq!(
+        response.status(),
+        200,
+        "valid browser authorization must reach the callback"
+    );
+
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("login exit timeout")
+        .expect("login output");
+    assert!(
+        output.status.success(),
+        "OAuth login failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
 async fn oauth_pkce_rejects_wrong_state_persists_encrypted_and_refreshes_after_restart() {
     let provider = Provider::start(None).await;
@@ -232,64 +299,7 @@ async fn oauth_pkce_rejects_wrong_state_persists_encrypted_and_refreshes_after_r
         "oauth",
     ]);
 
-    let mut command = tokio::process::Command::from(relay.command());
-    let mut child = command
-        .args(["auth", "login", "oauth"])
-        .env("BROWSER", browser())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-
-    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    let authorization_url = tokio::time::timeout(Duration::from_secs(15), async {
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.starts_with("http://") {
-                return Some(line);
-            }
-        }
-        None
-    })
-    .await
-    .unwrap();
-    let Some(authorization_url) = authorization_url else {
-        let output = child.wait_with_output().await.unwrap();
-        panic!(
-            "OAuth setup failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-
-    let authorization = url::Url::parse(&authorization_url).unwrap();
-    let query: HashMap<_, _> = authorization.query_pairs().into_owned().collect();
-    let redirect = &query["redirect_uri"];
-    let wrong = format!(
-        "{redirect}?code=fixture-code&state=invalid&iss={}",
-        provider.base
-    );
-    assert_eq!(
-        reqwest::get(wrong).await.unwrap().status(),
-        400,
-        "CSRF state must be validated before token exchange"
-    );
-
-    let response = reqwest::get(&authorization_url).await.unwrap();
-    assert_eq!(
-        response.status(),
-        200,
-        "valid browser authorization must reach the callback"
-    );
-
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "OAuth login failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_oauth_login(&relay, &provider.base, "oauth", CsrfProbe::Verify).await;
 
     let encrypted = std::fs::read(relay.directory.path().join("vault/oauth.enc")).unwrap();
     assert!(!String::from_utf8_lossy(&encrypted).contains("fixture-refresh"));
@@ -312,6 +322,75 @@ async fn oauth_pkce_rejects_wrong_state_persists_encrypted_and_refreshes_after_r
         8,
         "refreshed credentials must persist across daemon restart"
     );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn oauth_live_login_auto_refresh_and_logout_hot_reload_without_restart() {
+    let provider = Provider::start(None).await;
+
+    let mut relay = Relay::new().await;
+    relay.success(&[
+        "add",
+        "oauth",
+        "--url",
+        &format!("{}/mcp", provider.base),
+        "--auth",
+        "oauth",
+    ]);
+    relay.start().await;
+
+    let client = relay.uncached_client().await;
+    let missing = rpc_error(
+        client
+            .call_tool(tool_call("oauth__echo", serde_json::json!({"text": "pre"})))
+            .await,
+    );
+    assert_eq!(missing.data.unwrap()["relay"], "unavailable");
+
+    run_oauth_login(&relay, &provider.base, "oauth", CsrfProbe::Skip).await;
+
+    let logged_in = client
+        .call_tool(tool_call("oauth__echo", serde_json::json!({"text": "ok"})))
+        .await
+        .unwrap();
+    assert_eq!(text_of(&logged_in), "ok");
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let refreshed = client
+        .call_tool(tool_call(
+            "oauth__echo",
+            serde_json::json!({"text": "refreshed"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(text_of(&refreshed), "refreshed");
+    assert!(
+        provider.refreshes.load(Ordering::SeqCst) >= 1,
+        "live OAuth session must auto-refresh without restart"
+    );
+
+    let after_refresh = client
+        .call_tool(tool_call(
+            "oauth__echo",
+            serde_json::json!({"text": "still-live"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(text_of(&after_refresh), "still-live");
+
+    relay.success(&["auth", "logout", "oauth"]);
+    let revoked = rpc_error(
+        client
+            .call_tool(tool_call("oauth__echo", serde_json::json!({"text": "bye"})))
+            .await,
+    );
+    assert_eq!(
+        revoked.data.unwrap()["relay"],
+        "unavailable",
+        "OAuth logout must immediately revoke the live upstream session without restart"
+    );
+
     client.cancel().await.unwrap();
 }
 

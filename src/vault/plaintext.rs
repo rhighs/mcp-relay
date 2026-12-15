@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use zeroize::Zeroizing;
+
+use super::{Fingerprint, Fingerprints, SelfWrites};
 
 pub(crate) const CREDENTIALS_FILE: &str = "credentials.json";
 
@@ -70,14 +72,30 @@ impl PlaintextStore {
             .await
     }
 
-    pub(super) async fn write_json(&self, name: &str, value: &Value) -> Result<()> {
+    pub(super) async fn write_json(
+        &self,
+        name: &str,
+        value: &Value,
+        self_writes: Option<&SelfWrites>,
+    ) -> Result<()> {
         crate::config::valid_name(name)?;
 
         if !value.is_object() {
             bail!("structured credential for {name} must be a JSON object");
         }
 
-        self.update_entry(name, Some(value.clone())).await
+        let fingerprint = fingerprint_value(value)?;
+        if let Some(tracker) = self_writes {
+            tracker.record(name, fingerprint);
+        }
+        if let Err(error) = self.update_entry(name, Some(value.clone())).await {
+            if let Some(tracker) = self_writes {
+                tracker.forget(name, &fingerprint);
+            }
+            return Err(error);
+        }
+
+        Ok(())
     }
 
     pub(super) async fn remove(&self, name: &str) -> Result<()> {
@@ -86,18 +104,50 @@ impl PlaintextStore {
         self.update_entry(name, None).await
     }
 
+    pub(super) async fn fingerprints(&self, names: &BTreeSet<String>) -> Result<Fingerprints> {
+        if names.is_empty() {
+            return Ok(Fingerprints::default());
+        }
+
+        for name in names {
+            crate::config::valid_name(name)?;
+        }
+
+        let bytes = match crate::storage::read_private_if_exists(&self.path()).await {
+            Ok(Some(bytes)) => Zeroizing::new(bytes),
+            Ok(None) => return Ok(Fingerprints::default()),
+            Err(_) => {
+                return Ok(Fingerprints {
+                    entries: BTreeMap::new(),
+                    unreadable: names.clone(),
+                });
+            }
+        };
+
+        let entries = parse_entries(&bytes)?;
+        let mut result = Fingerprints::default();
+        for name in names {
+            if let Some(value) = entries.get(name) {
+                result
+                    .entries
+                    .insert(name.clone(), fingerprint_value(value)?);
+            }
+        }
+
+        Ok(result)
+    }
+
     fn path(&self) -> PathBuf {
         self.home.join(CREDENTIALS_FILE)
     }
 
     async fn load_entries(&self) -> Result<BTreeMap<String, Value>> {
-        let path = self.path();
-        if !tokio::fs::try_exists(&path).await? {
+        let Some(bytes) = crate::storage::read_private_if_exists(&self.path()).await? else {
             return Ok(BTreeMap::new());
-        }
+        };
+        let bytes = Zeroizing::new(bytes);
 
-        let bytes = Zeroizing::new(crate::storage::read_private(&path).await?);
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {CREDENTIALS_FILE}"))
+        parse_entries(&bytes)
     }
 
     async fn update_entry(&self, name: &str, value: Option<Value>) -> Result<()> {
@@ -123,6 +173,15 @@ impl PlaintextStore {
     }
 }
 
+fn parse_entries(bytes: &[u8]) -> Result<BTreeMap<String, Value>> {
+    serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid JSON in {CREDENTIALS_FILE}"))
+}
+
+fn fingerprint_value(value: &Value) -> Result<Fingerprint> {
+    let bytes = Zeroizing::new(serde_json::to_vec(value)?);
+    Ok(super::sha256(&bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +205,7 @@ mod tests {
             .write_json(
                 "stdio-server",
                 &serde_json::json!({"API_KEY": "secret-env"}),
+                None,
             )
             .await
             .unwrap();
@@ -241,7 +301,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .write_json("vercel", &serde_json::json!({"access_token": "tok"}))
+            .write_json("vercel", &serde_json::json!({"access_token": "tok"}), None)
             .await
             .unwrap();
         assert!(store.read_json("vercel").await.unwrap().is_some());
@@ -259,9 +319,73 @@ mod tests {
         assert!(store.read_json("bad").await.is_err());
         assert!(
             store
-                .write_json("bad", &serde_json::json!("not-an-object"))
+                .write_json("bad", &serde_json::json!("not-an-object"), None)
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn load_entries_sanitizes_malformed_json_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PlaintextStore::new(directory.path());
+        let secret = "ghp_top_level_secret_value";
+        crate::storage::write_private(
+            &directory.path().join(CREDENTIALS_FILE),
+            format!("\"{secret}\"").as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let read_err = store.read_string("alpha").await.unwrap_err();
+        let read_msg = format!("{read_err:#}");
+        assert!(read_msg.contains("invalid JSON in credentials.json"));
+        assert!(!read_msg.contains(secret));
+
+        let names = BTreeSet::from(["alpha".to_owned()]);
+        let fp_err = store.fingerprints(&names).await.unwrap_err();
+        let fp_msg = format!("{fp_err:#}");
+        assert!(fp_msg.contains("invalid JSON in credentials.json"));
+        assert!(!fp_msg.contains(secret));
+    }
+
+    #[tokio::test]
+    async fn fingerprints_marks_names_unreadable_on_private_file_violations() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PlaintextStore::new(directory.path());
+        store.write_string("alpha", b"tok-alpha").await.unwrap();
+        store.write_string("beta", b"tok-beta").await.unwrap();
+
+        let names = BTreeSet::from(["alpha".to_owned(), "beta".to_owned()]);
+        let healthy = store.fingerprints(&names).await.unwrap();
+        assert_eq!(healthy.entries.len(), 2);
+        assert!(healthy.unreadable.is_empty());
+
+        let file = directory.path().join(CREDENTIALS_FILE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let widened = store.fingerprints(&names).await.unwrap();
+            assert!(widened.entries.is_empty());
+            assert_eq!(widened.unreadable, names);
+
+            let target = directory.path().join("target.json");
+            crate::storage::write_private(&target, b"{\"alpha\":\"tok\"}")
+                .await
+                .unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            let symlinked = store.fingerprints(&names).await.unwrap();
+            assert!(symlinked.entries.is_empty());
+            assert_eq!(symlinked.unreadable, names);
+        }
+
+        let _ = std::fs::remove_file(&file);
+        std::fs::create_dir(&file).unwrap();
+        let dir_result = store.fingerprints(&names).await.unwrap();
+        assert!(dir_result.entries.is_empty());
+        assert_eq!(dir_result.unreadable, names);
     }
 }

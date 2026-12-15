@@ -226,15 +226,21 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) async fn load(home: &Path) -> Result<Self> {
-        let text = tokio::fs::read_to_string(home.join("config.toml"))
-            .await
-            .context("read config; run mcp-relay init first")?;
-        let config: Self = toml::from_str(&text).context("parse config.toml")?;
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).context("config.toml is not valid UTF-8")?;
+        let config: Self = toml::from_str(text).context("parse config.toml")?;
 
         config.validate()?;
 
         Ok(config)
+    }
+
+    pub(crate) async fn load(home: &Path) -> Result<Self> {
+        let bytes = tokio::fs::read(home.join("config.toml"))
+            .await
+            .context("read config; run mcp-relay init first")?;
+
+        Self::parse(&bytes)
     }
 
     pub(crate) async fn save(&self, home: &Path) -> Result<()> {

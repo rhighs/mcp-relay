@@ -96,7 +96,7 @@ pub(crate) async fn login(
     let _guard = vault.lock(name, crate::storage::LOCK_WAIT).await?;
     destination.save(credentials).await?;
 
-    println!("Authenticated {name}. Restart the relay to use the new credential.");
+    println!("Authenticated {name}. Running relays reload automatically.");
     Ok(())
 }
 

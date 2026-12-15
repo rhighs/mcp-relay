@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -11,6 +12,7 @@ pub(crate) struct Relay {
     pub endpoint: String,
     pub token: String,
     pub env: Vec<(&'static str, std::ffi::OsString)>,
+    key_file: Option<PathBuf>,
     child: Option<Child>,
 }
 
@@ -29,11 +31,21 @@ impl Relay {
             String::from_utf8_lossy(&output.stderr)
         );
 
+        Self::init(directory, Some(key))
+    }
+
+    pub(crate) async fn new_file() -> Self {
+        let directory = tempfile::tempdir().expect("temporary relay directory is created");
+        Self::init(directory, None)
+    }
+
+    fn init(directory: tempfile::TempDir, key_file: Option<PathBuf>) -> Self {
         let mut relay = Self {
             directory,
             endpoint: String::new(),
             token: String::new(),
             env: Vec::new(),
+            key_file,
             child: None,
         };
         relay.success(&["init"]);
@@ -90,16 +102,18 @@ impl Relay {
 
     pub(crate) fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-relay"));
-        command.env(
-            "AMBIENT_SHOULD_NOT_REACH_UPSTREAM",
-            "ambient-secret-fixture",
-        );
-        command.envs(self.env.iter().map(|(key, val)| (key, val)));
         command
-            .arg("--home")
-            .arg(self.directory.path())
-            .arg("--vault-key-file")
-            .arg(self.directory.path().join("key"));
+            .env(
+                "AMBIENT_SHOULD_NOT_REACH_UPSTREAM",
+                "ambient-secret-fixture",
+            )
+            .env_remove("MCP_RELAY_VAULT")
+            .env_remove("MCP_RELAY_VAULT_KEY_FILE");
+        command.envs(self.env.iter().map(|(key, val)| (key, val)));
+        command.arg("--home").arg(self.directory.path());
+        if let Some(key) = &self.key_file {
+            command.arg("--vault-key-file").arg(key);
+        }
         command
     }
 
@@ -115,6 +129,29 @@ impl Relay {
             String::from_utf8_lossy(&output.stderr)
         );
         output
+    }
+
+    pub(crate) fn set_secret(&self, args: &[&str], secret: &str) {
+        let mut child = self
+            .command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("auth set command spawns");
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(secret.as_bytes())
+            .expect("secret writes to stdin");
+        let output = child.wait_with_output().expect("auth set completes");
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     pub(crate) fn add_http(&self, name: &str, endpoint: &str) {
@@ -184,6 +221,16 @@ impl Relay {
         child
     }
 
+    #[cfg(unix)]
+    pub(crate) fn sighup(&self) {
+        let child = self.child.as_ref().expect("relay is running");
+        let status = Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .status()
+            .expect("kill is available");
+        assert!(status.success(), "SIGHUP delivery failed");
+    }
+
     pub(crate) async fn client(
         &self,
     ) -> rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig> {
@@ -192,6 +239,17 @@ impl Relay {
                 .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28),
         )
         .await
+    }
+
+    pub(crate) async fn uncached_client(
+        &self,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig> {
+        let client = self.client().await;
+        client
+            .peer()
+            .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
+            .await;
+        client
     }
 
     pub(crate) async fn client_with<S: rmcp::ClientHandler>(

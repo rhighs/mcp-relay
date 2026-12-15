@@ -1,6 +1,6 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use rmcp::model::{
@@ -19,78 +19,55 @@ use super::aggregate::{self, Item};
 use super::failure::{self, Relay, Scope};
 use super::forward;
 use super::legacy;
-use super::parked::{Key, Parked};
-use super::progressive::{self, MetaTool};
+use super::parked::Key;
+use super::progressive;
 use super::response;
+use super::state::{AcquiredUpstream, CallPlan, Snapshot, State, ToolList};
 use super::surface::Surface;
-use crate::config::{Config, Disclosure, ProgressiveConfig};
-use crate::naming::{UPSTREAM_SCOPE, parse_resource, prefixed, resource_uri, split_name};
-use crate::upstream::{Connection, Connections};
+use crate::config::Config;
+use crate::naming::{parse_resource, resource_uri};
 use crate::vault::Vault;
 
 const INSTRUCTIONS: &str = "Tools and prompts are named upstream__name. Resources are wrapped as mcp-relay://upstream/?uri=<uri> and resource templates as mcp-relay://upstream/raw/<template>. Set _meta \"dev.mcp-relay/upstream\" on a list request to list one upstream. Upstream input requests reach clients only as input_required results; tasks and subscriptions are not exposed by this relay.";
 
-struct Route<'a> {
-    name: &'a str,
-    connection: &'a Connection,
-    item: String,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct Gateway {
     vault: Vault,
-    connections: Arc<Connections>,
-    permits: Arc<Semaphore>,
-    parked: Parked,
-    timeout: Duration,
-    disclosure: Disclosure,
-    progressive: ProgressiveConfig,
+    state: State,
 }
 
 impl Gateway {
     pub(crate) fn new(config: &Config, vault: Vault) -> Self {
-        let connections = config
-            .upstreams
-            .iter()
-            .filter(|(_, upstream)| upstream.is_enabled())
-            .map(|(name, upstream)| (name.clone(), Connection::new(upstream.clone())))
-            .collect();
-        let timeout = Duration::from_secs(config.timeout_seconds);
-
         Self {
             vault,
-            connections: Arc::new(connections),
-            permits: Arc::new(Semaphore::new(config.concurrency)),
-            parked: Parked::new(config.concurrency, timeout),
-            timeout,
-            disclosure: config.disclosure,
-            progressive: config.progressive.clone(),
+            state: State::new(config),
         }
     }
 
-    fn progressive_active(&self) -> bool {
-        progressive::is_active(self.disclosure, &self.connections)
+    pub(crate) fn reconcile(&self, config: &Config, invalidated: &BTreeSet<String>) {
+        self.state.reconcile(config, invalidated);
     }
 
     pub(crate) async fn close(&self) {
-        self.parked.clear();
+        self.state.close().await;
+    }
 
-        let mut closing = tokio::task::JoinSet::new();
-        for connection in self.connections.values() {
-            let connection = connection.clone();
-            closing.spawn(async move { connection.close().await });
-        }
+    #[cfg(test)]
+    pub(crate) fn connection(&self, name: &str) -> Option<crate::upstream::Connection> {
+        self.state.snapshot().connections.get(name).cloned()
+    }
 
-        while closing.join_next().await.is_some() {}
+    #[cfg(test)]
+    pub(crate) fn disclosure(&self) -> crate::config::Disclosure {
+        self.state.snapshot().disclosure
     }
 
     async fn admit<T>(
-        &self,
+        permits: &Semaphore,
         context: &RequestContext<RoleServer>,
         operation: impl Future<Output = Result<T, ErrorData>>,
     ) -> Result<T, ErrorData> {
-        let _permit = self
-            .permits
+        let _permit = permits
             .try_acquire()
             .map_err(|_| Relay::Busy.error("relay is busy; retry later"))?;
 
@@ -101,15 +78,15 @@ impl Gateway {
     }
 
     async fn bounded<T>(
-        &self,
+        snapshot: &Snapshot,
         context: &RequestContext<RoleServer>,
         upstream: &str,
         operation: impl Future<Output = Result<T>>,
     ) -> Result<T, ErrorData> {
         let surface = Surface::of(context);
 
-        self.admit(context, async {
-            tokio::time::timeout(self.timeout, operation)
+        Self::admit(&snapshot.permits, context, async {
+            tokio::time::timeout(snapshot.timeout, operation)
                 .await
                 .map_err(|_| {
                     Relay::Timeout.error("upstream request timed out; call was not retried")
@@ -125,40 +102,21 @@ impl Gateway {
         context: &RequestContext<RoleServer>,
     ) -> Result<Vec<T>, ErrorData> {
         reject_cursor(request)?;
-
-        let targets = aggregate::targets(&self.connections, &context.meta)?;
+        let (snapshot, targets) = self.state.acquire_catalogue(&context.meta)?;
         let surface = Surface::of(context);
 
-        self.admit(
+        Self::admit(
+            &snapshot.permits,
             context,
-            aggregate::aggregate(targets, &self.vault, self.timeout, surface),
+            aggregate::aggregate(targets, &self.vault, snapshot.timeout, surface),
         )
         .await
-    }
-
-    fn upstream(&self, name: &str) -> Result<(&str, &Connection), ErrorData> {
-        self.connections
-            .get_key_value(name)
-            .map(|(name, connection)| (name.as_str(), connection))
-            .ok_or_else(|| Relay::UnknownUpstream.error("unknown upstream"))
-    }
-
-    fn route(&self, name: &str) -> Result<Route<'_>, ErrorData> {
-        let (upstream, item) = split_name(name)?;
-        let (name, connection) = self.upstream(upstream)?;
-
-        Ok(Route {
-            name,
-            connection,
-            item: item.to_owned(),
-        })
     }
 
     async fn forward_interactive<T>(
         &self,
         context: &RequestContext<RoleServer>,
-        name: &str,
-        connection: &Connection,
+        target: AcquiredUpstream,
         key: Key,
         request: ClientRequest,
         map: fn(ServerResult, &RequestMetaObject, Surface, &str) -> Result<T>,
@@ -168,33 +126,49 @@ impl Gateway {
             Key::Resource(_) => Scope::ReadResource,
             Key::Tool(_) | Key::Prompt(_) => Scope::General,
         };
-        let classify = |error: &anyhow::Error| failure::classify(error, name, surface, scope);
+        let classify =
+            |error: &anyhow::Error| failure::classify(error, &target.name, surface, scope);
 
-        self.admit(context, async {
-            let deadline = tokio::time::Instant::now() + self.timeout;
-            let peer = tokio::time::timeout_at(deadline, connection.peer(&self.vault, name))
-                .await
-                .map_err(|_| {
-                    Relay::Timeout.error("upstream request timed out; call was not retried")
-                })?
-                .map_err(|error| classify(&error))?;
+        Self::admit(&target.snapshot.permits, context, async {
+            let deadline = tokio::time::Instant::now() + target.snapshot.timeout;
+            let peer = tokio::time::timeout_at(
+                deadline,
+                target.connection.peer(&self.vault, &target.name),
+            )
+            .await
+            .map_err(|_| Relay::Timeout.error("upstream request timed out; call was not retried"))?
+            .map_err(|error| classify(&error))?;
 
             if !forward::modern(&peer)
                 && let Some((state, responses)) = legacy::relay_resume(&request)
             {
-                let result = self
-                    .parked
-                    .resume(&state, key, responses, &context.meta, surface)
+                let parked = self.state.parked();
+                let result = parked
+                    .resume(
+                        &state,
+                        key,
+                        &target.connection,
+                        responses,
+                        &context.meta,
+                        surface,
+                    )
                     .await
                     .map_err(|error| classify(&error))?;
-                return map(result, &context.meta, surface, name).map_err(|error| classify(&error));
+                return map(result, &context.meta, surface, &target.name)
+                    .map_err(|error| classify(&error));
             }
 
             tokio::time::timeout_at(deadline, async {
-                let result =
-                    forward::send(&peer, connection, &self.parked, Some(key), context, request)
-                        .await?;
-                map(result, &context.meta, surface, name)
+                let result = forward::send(
+                    &peer,
+                    &target.connection,
+                    self.state.parked(),
+                    Some(key),
+                    context,
+                    request,
+                )
+                .await?;
+                map(result, &context.meta, surface, &target.name)
             })
             .await
             .map_err(|_| Relay::Timeout.error("upstream request timed out; call was not retried"))?
@@ -206,8 +180,9 @@ impl Gateway {
 
 impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
-        let instructions = if self.progressive_active() {
-            progressive::instructions(&self.progressive)
+        let snapshot = self.state.snapshot();
+        let instructions = if snapshot.progressive_active() {
+            progressive::instructions(&snapshot.progressive)
         } else {
             INSTRUCTIONS.to_owned()
         };
@@ -230,19 +205,18 @@ impl ServerHandler for Gateway {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools = if self.progressive_active() && !context.meta.contains_key(UPSTREAM_SCOPE) {
-            reject_cursor(request)?;
-            let fut = progressive::list_tools(
-                self.disclosure,
-                &self.progressive,
-                &self.connections,
-                &self.vault,
-                self.timeout,
-                Surface::of(&context),
-            );
-            self.admit(&context, fut).await?
-        } else {
-            self.catalogue(request, &context).await?
+        reject_cursor(request)?;
+        let (snapshot, plan) = self.state.acquire_tool_list(&context.meta)?;
+        let surface = Surface::of(&context);
+        let tools = match plan {
+            ToolList::Progressive(entries) => {
+                let fut = progressive::list_tools(&snapshot, entries, &self.vault, surface);
+                Self::admit(&snapshot.permits, &context, fut).await?
+            }
+            ToolList::Catalogue(targets) => {
+                let fut = aggregate::aggregate(targets, &self.vault, snapshot.timeout, surface);
+                Self::admit(&snapshot.permits, &context, fut).await?
+            }
         };
 
         Ok(ListToolsResult {
@@ -253,55 +227,30 @@ impl ServerHandler for Gateway {
 
     async fn call_tool(
         &self,
-        mut request: CallToolRequestParams,
+        request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let active = self.progressive_active();
-        let (name, connection, key) = if active
-            && let Some(meta) = progressive::resolve_meta_tool(&self.progressive, &request.name)
-        {
-            if meta != MetaTool::Execute {
+        match self.state.acquire_tool_call(request, &context.meta)? {
+            CallPlan::Discovery(snapshot, discovery) => {
                 let fut = progressive::dispatch_discovery(
-                    meta,
-                    &request,
-                    &self.progressive,
-                    &self.connections,
+                    discovery,
+                    &snapshot,
                     &self.vault,
-                    self.timeout,
                     Surface::of(&context),
                 );
-                return self.admit(&context, fut).await;
+                Self::admit(&snapshot.permits, &context, fut).await
             }
-            let (server, forwarded) = progressive::prepare_execute(request)?;
-            let (name, connection) = self.upstream(&server)?;
-            let key = Key::Tool(prefixed(name, &forwarded.name));
-            request = forwarded;
-            (name, connection, key)
-        } else {
-            let key = Key::Tool(request.name.to_string());
-            let route = self.route(&request.name)?;
-            if active {
-                progressive::check_direct_call(
-                    self.disclosure,
-                    &self.progressive,
-                    route.connection,
-                    &context.meta,
-                    &request.name,
-                )?;
+            CallPlan::Forward(target, key, request) => {
+                self.forward_interactive(
+                    &context,
+                    target,
+                    key,
+                    CallToolRequest::new(request).into(),
+                    response::tool,
+                )
+                .await
             }
-            request.name = route.item.into();
-            (route.name, route.connection, key)
-        };
-
-        self.forward_interactive(
-            &context,
-            name,
-            connection,
-            key,
-            CallToolRequest::new(request).into(),
-            response::tool,
-        )
-        .await
+        }
     }
 
     async fn list_prompts(
@@ -321,13 +270,12 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
         let key = Key::Prompt(request.name.clone());
-        let route = self.route(&request.name)?;
+        let route = self.state.acquire_route(&request.name)?;
         request.name = route.item;
 
         self.forward_interactive(
             &context,
-            route.name,
-            route.connection,
+            route.upstream,
             key,
             GetPromptRequest::new(request).into(),
             response::prompt,
@@ -363,14 +311,13 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let (upstream, original) = parse_resource(&request.uri)?;
-        let (name, connection) = self.upstream(&upstream)?;
-        let key = Key::Resource(resource_uri(name, &original));
+        let target = self.state.acquire_upstream(&upstream)?;
+        let key = Key::Resource(resource_uri(&target.name, &original));
         request.uri = original;
 
         self.forward_interactive(
             &context,
-            name,
-            connection,
+            target,
             key,
             ReadResourceRequest::new(request).into(),
             response::resource,
@@ -383,22 +330,23 @@ impl ServerHandler for Gateway {
         mut request: CompleteRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CompleteResult, ErrorData> {
-        let (name, connection) = match &mut request.r#ref {
+        let target = match &mut request.r#ref {
             Reference::Prompt(prompt) => {
-                let route = self.route(&prompt.name)?;
+                let route = self.state.acquire_route(&prompt.name)?;
                 prompt.name = route.item;
-                (route.name, route.connection)
+                route.upstream
             }
             Reference::Resource(template) => {
                 let (upstream, original) = parse_resource(&template.uri)?;
                 template.uri = original;
-                self.upstream(&upstream)?
+                self.state.acquire_upstream(&upstream)?
             }
             _ => return Err(Relay::Unsupported.error("unsupported completion reference")),
         };
 
-        self.bounded(&context, name, async {
-            let peer = connection.peer(&self.vault, name).await?;
+        let snapshot = Arc::clone(&target.snapshot);
+        Self::bounded(&snapshot, &context, &target.name, async {
+            let peer = target.connection.peer(&self.vault, &target.name).await?;
             if peer
                 .peer_info()
                 .is_none_or(|info| info.capabilities.completions.is_none())
@@ -409,7 +357,16 @@ impl ServerHandler for Gateway {
             }
 
             let request = CompleteRequest::new(request).into();
-            match forward::send(&peer, connection, &self.parked, None, &context, request).await? {
+            match forward::send(
+                &peer,
+                &target.connection,
+                self.state.parked(),
+                None,
+                &context,
+                request,
+            )
+            .await?
+            {
                 ServerResult::CompleteResult(mut result) => {
                     result.result_type.get_or_insert(ResultType::COMPLETE);
                     Ok(result)

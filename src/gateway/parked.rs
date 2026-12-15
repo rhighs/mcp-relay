@@ -15,7 +15,7 @@ use super::failure::Relay;
 use super::forward::unsupported;
 use super::legacy::url_required;
 use super::surface::Surface;
-use crate::upstream::{Ask, supports_elicitation};
+use crate::upstream::{Ask, Connection, supports_elicitation};
 
 pub(super) const STATE_PREFIX: &str = "mcp-relay:";
 
@@ -39,6 +39,7 @@ pub(super) enum Step {
 #[derive(Debug)]
 pub(super) struct Call {
     pub(super) key: Key,
+    pub(super) connection: Connection,
     pub(super) steps: mpsc::Receiver<Step>,
     pub(super) done: CancellationToken,
     pub(super) created: Instant,
@@ -48,6 +49,13 @@ pub(super) struct Call {
 struct Entry {
     call: Call,
     reply: oneshot::Sender<ElicitResult>,
+}
+
+#[derive(Debug)]
+struct ParkedState {
+    entries: HashMap<String, Entry>,
+    capacity: usize,
+    timeout: Duration,
 }
 
 #[must_use]
@@ -68,43 +76,58 @@ impl Drop for Evict {
         self.done.cancel();
         self.parked
             .lock()
+            .entries
             .retain(|_, entry| !entry.call.done.is_cancelled());
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct Parked {
-    entries: Arc<Mutex<HashMap<String, Entry>>>,
-    capacity: usize,
-    timeout: Duration,
+    state: Arc<Mutex<ParkedState>>,
 }
 
 impl Parked {
     pub(super) fn new(capacity: usize, timeout: Duration) -> Self {
         Self {
-            entries: Arc::new(Mutex::new(HashMap::new())),
-            capacity,
-            timeout,
+            state: Arc::new(Mutex::new(ParkedState {
+                entries: HashMap::new(),
+                capacity,
+                timeout,
+            })),
         }
     }
 
     pub(super) fn timeout(&self) -> Duration {
-        self.timeout
+        self.lock().timeout
+    }
+
+    pub(super) fn reconfigure(&self, capacity: usize, timeout: Duration) {
+        let mut state = self.lock();
+        state.capacity = capacity;
+        state.timeout = timeout;
+        sweep(&mut state);
     }
 
     pub(super) fn clear(&self) {
-        self.lock().clear();
+        let mut state = self.lock();
+        for entry in state.entries.values() {
+            entry.call.done.cancel();
+        }
+        state.entries.clear();
     }
 
     pub(super) async fn resume(
         &self,
         state: &str,
         key: Key,
+        connection: &Connection,
         responses: Option<InputResponses>,
         meta: &RequestMetaObject,
         surface: Surface,
     ) -> Result<ServerResult> {
-        let entry = self.claim(state, &key).map_err(anyhow::Error::new)?;
+        let entry = self
+            .claim(state, &key, connection)
+            .map_err(anyhow::Error::new)?;
 
         let answer = responses
             .and_then(|mut map| map.remove(ELICITATION_KEY))
@@ -124,7 +147,7 @@ impl Parked {
         meta: &RequestMetaObject,
         surface: Surface,
     ) -> Result<ServerResult> {
-        let remaining = self.timeout.saturating_sub(call.created.elapsed());
+        let remaining = self.timeout().saturating_sub(call.created.elapsed());
 
         match tokio::time::timeout(remaining, call.steps.recv()).await? {
             Some(Step::Done(Ok(result))) => Ok(result),
@@ -149,52 +172,52 @@ impl Parked {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, ParkedState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sweep(&self, entries: &mut HashMap<String, Entry>) {
-        entries.retain(|_, entry| {
-            !entry.reply.is_closed()
-                && !entry.call.done.is_cancelled()
-                && entry.call.created.elapsed() < self.timeout
-        });
-    }
-
-    fn insert(
+    pub(super) fn insert(
         &self,
         call: Call,
         reply: oneshot::Sender<ElicitResult>,
     ) -> Result<String, ErrorData> {
-        let mut entries = self.lock();
-        self.sweep(&mut entries);
+        let mut state = self.lock();
+        sweep(&mut state);
 
         if call.done.is_cancelled() {
             return Err(expired());
         }
-        if entries.len() >= self.capacity {
+        if state.entries.len() >= state.capacity {
             return Err(Relay::Busy.error("relay is busy; retry later"));
         }
 
-        let state = random_state()?;
-        entries.insert(state.clone(), Entry { call, reply });
+        let token = random_state()?;
+        state.entries.insert(token.clone(), Entry { call, reply });
 
-        Ok(state)
+        Ok(token)
     }
 
-    fn claim(&self, state: &str, key: &Key) -> Result<Entry, ErrorData> {
-        let mut entries = self.lock();
-        self.sweep(&mut entries);
+    fn claim(&self, token: &str, key: &Key, connection: &Connection) -> Result<Entry, ErrorData> {
+        let mut state = self.lock();
+        sweep(&mut state);
 
-        if !entries
-            .get(state)
-            .is_some_and(|entry| &entry.call.key == key)
-        {
+        if !state.entries.get(token).is_some_and(|entry| {
+            &entry.call.key == key && entry.call.connection.same_instance(connection)
+        }) {
             return Err(expired());
         }
 
-        entries.remove(state).ok_or_else(expired)
+        state.entries.remove(token).ok_or_else(expired)
     }
+}
+
+fn sweep(state: &mut ParkedState) {
+    let timeout = state.timeout;
+    state.entries.retain(|_, entry| {
+        !entry.reply.is_closed()
+            && !entry.call.done.is_cancelled()
+            && entry.call.created.elapsed() < timeout
+    });
 }
 
 fn expired() -> ErrorData {
@@ -228,11 +251,25 @@ mod tests {
     use super::*;
     use rmcp::model::ErrorCode;
 
-    fn call_for(key: Key, done: CancellationToken) -> (Call, mpsc::Sender<Step>) {
+    fn sample_connection() -> Connection {
+        Connection::new(crate::config::Upstream::Stdio {
+            command: "fixture".into(),
+            args: Vec::new(),
+            enabled: true,
+            disclosure: crate::config::UpstreamDisclosure::Inherit,
+        })
+    }
+
+    fn call_for(
+        key: Key,
+        connection: &Connection,
+        done: CancellationToken,
+    ) -> (Call, mpsc::Sender<Step>) {
         let (tx, steps) = mpsc::channel(1);
         (
             Call {
                 key,
+                connection: connection.clone(),
                 steps,
                 done,
                 created: Instant::now(),
@@ -242,63 +279,75 @@ mod tests {
     }
 
     #[test]
-    fn parked_entries_are_single_use_key_bound_capped_and_swept() {
+    fn parked_entries_are_single_use_key_and_connection_bound_capped_and_swept() {
+        let conn = sample_connection();
+        let other = sample_connection();
         let parked = Parked::new(2, Duration::from_secs(60));
         let (reply_a, _rx_a) = oneshot::channel();
-        let (call_a, _tx_a) = call_for(Key::Tool("s__a".into()), CancellationToken::new());
+        let (call_a, _tx_a) = call_for(Key::Tool("s__a".into()), &conn, conn.eviction_token());
         let state_a = parked.insert(call_a, reply_a).unwrap();
         assert!(state_a.starts_with(STATE_PREFIX));
         assert_eq!(state_a.len(), STATE_PREFIX.len() + STATE_TOKEN_BYTES * 2);
 
         let (reply_b, rx_b) = oneshot::channel();
-        let (call_b, _tx_b) = call_for(Key::Tool("s__b".into()), CancellationToken::new());
+        let (call_b, _tx_b) = call_for(Key::Tool("s__b".into()), &conn, conn.eviction_token());
         let state_b = parked.insert(call_b, reply_b).unwrap();
 
         let (reply_c, _rx_c) = oneshot::channel();
-        let (call_c, _tx_c) = call_for(Key::Tool("s__c".into()), CancellationToken::new());
+        let (call_c, _tx_c) = call_for(Key::Tool("s__c".into()), &conn, conn.eviction_token());
         let busy = parked.insert(call_c, reply_c).unwrap_err();
         assert_eq!(busy.data.unwrap()["relay"], "busy");
 
         let wrong_key = parked
-            .claim(&state_a, &Key::Prompt("s__a".into()))
+            .claim(&state_a, &Key::Prompt("s__a".into()), &conn)
             .unwrap_err();
         assert_eq!(wrong_key.code, ErrorCode::INVALID_PARAMS);
         assert_eq!(wrong_key.data.unwrap()["relay"], "expired");
 
-        assert!(parked.claim(&state_a, &Key::Tool("s__a".into())).is_ok());
+        let wrong_conn = parked
+            .claim(&state_a, &Key::Tool("s__a".into()), &other)
+            .unwrap_err();
+        assert_eq!(wrong_conn.data.unwrap()["relay"], "expired");
+
+        assert!(
+            parked
+                .claim(&state_a, &Key::Tool("s__a".into()), &conn)
+                .is_ok()
+        );
         let replay = parked
-            .claim(&state_a, &Key::Tool("s__a".into()))
+            .claim(&state_a, &Key::Tool("s__a".into()), &conn)
             .unwrap_err();
         assert_eq!(replay.data.unwrap()["relay"], "expired");
 
         drop(rx_b);
         let closed = parked
-            .claim(&state_b, &Key::Tool("s__b".into()))
+            .claim(&state_b, &Key::Tool("s__b".into()), &conn)
             .unwrap_err();
         assert_eq!(closed.data.unwrap()["relay"], "expired");
 
         let expired = Parked::new(1, Duration::ZERO);
         let (reply_d, _rx_d) = oneshot::channel();
-        let (call_d, _tx_d) = call_for(Key::Resource("r".into()), CancellationToken::new());
+        let (call_d, _tx_d) = call_for(Key::Resource("r".into()), &conn, conn.eviction_token());
         let state_d = expired.insert(call_d, reply_d).unwrap();
         let stale = expired
-            .claim(&state_d, &Key::Resource("r".into()))
+            .claim(&state_d, &Key::Resource("r".into()), &conn)
             .unwrap_err();
         assert_eq!(stale.data.unwrap()["relay"], "expired");
 
         let (reply_e, _rx_e) = oneshot::channel();
-        let (call_e, _tx_e) = call_for(Key::Resource("r".into()), CancellationToken::new());
+        let (call_e, _tx_e) = call_for(Key::Resource("r".into()), &conn, conn.eviction_token());
         assert!(expired.insert(call_e, reply_e).is_ok());
     }
 
     #[test]
     fn evict_guard_drops_parked_reply_immediately_and_rejects_late_inserts() {
+        let conn = sample_connection();
         let parked = Parked::new(2, Duration::from_secs(60));
-        let done = CancellationToken::new();
+        let done = conn.eviction_token();
         let evict = Evict::new(parked.clone(), done.clone());
 
         let (reply, mut rx) = oneshot::channel();
-        let (call, _tx) = call_for(Key::Tool("s__a".into()), done.clone());
+        let (call, _tx) = call_for(Key::Tool("s__a".into()), &conn, done.clone());
         let state = parked.insert(call, reply).unwrap();
         assert!(matches!(
             rx.try_recv(),
@@ -310,11 +359,54 @@ mod tests {
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
-        assert!(parked.claim(&state, &Key::Tool("s__a".into())).is_err());
+        assert!(
+            parked
+                .claim(&state, &Key::Tool("s__a".into()), &conn)
+                .is_err()
+        );
 
         let (late_reply, _late_rx) = oneshot::channel();
-        let (late_call, _late_tx) = call_for(Key::Tool("s__a".into()), done);
+        let (late_call, _late_tx) = call_for(Key::Tool("s__a".into()), &conn, done);
         let late = parked.insert(late_call, late_reply).unwrap_err();
         assert_eq!(late.data.unwrap()["relay"], "expired");
+    }
+
+    #[test]
+    fn connection_eviction_sweeps_only_old_instance_and_rejects_late_parks() {
+        let old_conn = sample_connection();
+        let new_conn = sample_connection();
+        let parked = Parked::new(1, Duration::from_secs(60));
+        let key = Key::Tool("alpha__a".into());
+
+        let (reply_old, mut rx_old) = oneshot::channel();
+        let (call_old, _tx_old) = call_for(key.clone(), &old_conn, old_conn.eviction_token());
+        let state_old = parked.insert(call_old, reply_old).unwrap();
+
+        parked.reconfigure(2, Duration::from_secs(30));
+        assert_eq!(parked.timeout(), Duration::from_secs(30));
+
+        let (reply_new, mut rx_new) = oneshot::channel();
+        let (call_new, _tx_new) = call_for(key.clone(), &new_conn, new_conn.eviction_token());
+        let state_new = parked.insert(call_new, reply_new).unwrap();
+
+        old_conn.evict();
+        assert!(parked.claim(&state_old, &key, &old_conn).is_err());
+        assert!(parked.claim(&state_old, &key, &new_conn).is_err());
+
+        let (late_reply, _late_rx) = oneshot::channel();
+        let (late_call, _late_tx) = call_for(key.clone(), &old_conn, old_conn.eviction_token());
+        let late = parked.insert(late_call, late_reply).unwrap_err();
+        assert_eq!(late.data.unwrap()["relay"], "expired");
+
+        parked.reconfigure(2, Duration::from_secs(30));
+        assert!(matches!(
+            rx_old.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            rx_new.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(parked.claim(&state_new, &key, &new_conn).is_ok());
     }
 }

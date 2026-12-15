@@ -142,7 +142,7 @@ pub(super) async fn add(
     config.upstreams.insert(name.clone(), upstream);
     config.save(home).await?;
 
-    println!("Added {name}. Restart the relay after changes.");
+    println!("Added {name}. Running relays reload automatically.");
     Ok(())
 }
 
@@ -157,7 +157,7 @@ pub(super) async fn remove(home: &Path, key_file: Option<&Path>, name: String) -
     vault.remove(&name).await?;
     config.save(home).await?;
 
-    println!("Removed {name}. Restart the relay after changes.");
+    println!("Removed {name}. Running relays reload automatically.");
     Ok(())
 }
 
@@ -197,7 +197,11 @@ pub(super) async fn config_set(home: &Path, key: &str, value: &str) -> Result<()
     let mut config = Config::load(home).await?;
     crate::config::set_value(&mut config, key, value)?;
     config.save(home).await?;
-    println!("Updated {key}. Restart the relay to apply changes.");
+    if key == "listen" {
+        println!("Updated {key}. Restart the relay to apply the new listen address.");
+    } else {
+        println!("Updated {key}. Running relays reload automatically.");
+    }
     Ok(())
 }
 

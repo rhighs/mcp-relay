@@ -87,7 +87,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
                 bail!("unknown server {name}; run mcp-relay list to see configured servers");
             }
             vault.remove(&name).await?;
-            println!("Local credential removed. Restart the relay.");
+            println!("Local credential removed. Running relays reload automatically.");
             Ok(())
         }
         AuthCommand::Set { name, env, stdin } => {
@@ -149,9 +149,11 @@ async fn set(
     }
 
     match vault.storage() {
-        Credentials::Vault => println!("Credential encrypted. Restart the relay."),
+        Credentials::Vault => {
+            println!("Credential encrypted. Running relays reload automatically.")
+        }
         Credentials::File => {
-            println!("Credential saved to {CREDENTIALS_FILE}. Restart the relay.")
+            println!("Credential saved to {CREDENTIALS_FILE}. Running relays reload automatically.")
         }
     }
     Ok(())
