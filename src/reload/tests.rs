@@ -243,3 +243,130 @@ async fn unreadable_encrypted_entry_fails_closed_without_blocking_startup_or_oth
 
     gateway.close().await;
 }
+
+#[tokio::test]
+async fn unreadable_plaintext_credentials_fail_closed_without_churn_and_recover() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("file-home");
+    let bearer = http_upstream("https://bearer.test/mcp", Auth::Bearer);
+    let stdio = Upstream::Stdio {
+        command: "npx".into(),
+        args: vec!["server".into()],
+        enabled: true,
+        disclosure: UpstreamDisclosure::Inherit,
+    };
+    let bearer_binding = bearer.binding("bearer").unwrap();
+    let stdio_binding = stdio.binding("stdio").unwrap();
+
+    let mut config = Config::default();
+    assert_eq!(config.credentials, Credentials::File);
+    config.upstreams.insert("bearer".into(), bearer);
+    config.upstreams.insert("stdio".into(), stdio);
+    config.save(&home).await.unwrap();
+
+    let external = Vault::open(&home, Credentials::File, None).await.unwrap();
+    external
+        .write("bearer", &bearer_binding, b"bearer-v1")
+        .await
+        .unwrap();
+    external
+        .write_json(
+            "stdio",
+            &stdio_binding,
+            &serde_json::json!({"API_KEY": "secret-v1"}),
+        )
+        .await
+        .unwrap();
+
+    let (_, gateway, reloader) = setup(&home, None, None).await;
+    let bearer_live = gateway.connection("bearer").unwrap();
+    let stdio_live = gateway.connection("stdio").unwrap();
+
+    let credentials_path = home.join(CREDENTIALS_FILE);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(&credentials_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::remove_file(&credentials_path).unwrap();
+        std::fs::create_dir(&credentials_path).unwrap();
+    }
+
+    reloader.sync().await;
+    let bearer_after_bad = gateway.connection("bearer").unwrap();
+    let stdio_after_bad = gateway.connection("stdio").unwrap();
+    assert!(!bearer_after_bad.same_instance(&bearer_live));
+    assert!(!stdio_after_bad.same_instance(&stdio_live));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(bearer_live.is_closed());
+    assert!(stdio_live.is_closed());
+
+    reloader.sync().await;
+    assert!(
+        gateway
+            .connection("bearer")
+            .unwrap()
+            .same_instance(&bearer_after_bad)
+    );
+    assert!(
+        gateway
+            .connection("stdio")
+            .unwrap()
+            .same_instance(&stdio_after_bad)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(&credentials_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::remove_dir(&credentials_path).unwrap();
+        external
+            .write("bearer", &bearer_binding, b"bearer-v1")
+            .await
+            .unwrap();
+        external
+            .write_json(
+                "stdio",
+                &stdio_binding,
+                &serde_json::json!({"API_KEY": "secret-v1"}),
+            )
+            .await
+            .unwrap();
+    }
+
+    reloader.sync().await;
+    let bearer_recovered = gateway.connection("bearer").unwrap();
+    let stdio_recovered = gateway.connection("stdio").unwrap();
+    assert!(!bearer_recovered.same_instance(&bearer_after_bad));
+    assert!(!stdio_recovered.same_instance(&stdio_after_bad));
+
+    crate::storage::write_private(&credentials_path, b"{broken")
+        .await
+        .unwrap();
+    reloader.sync().await;
+    assert!(
+        gateway
+            .connection("bearer")
+            .unwrap()
+            .same_instance(&bearer_recovered)
+    );
+    assert!(
+        gateway
+            .connection("stdio")
+            .unwrap()
+            .same_instance(&stdio_recovered)
+    );
+    assert!(!bearer_recovered.is_closed());
+    assert!(!stdio_recovered.is_closed());
+
+    gateway.close().await;
+}
