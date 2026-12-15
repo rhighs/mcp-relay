@@ -49,3 +49,6 @@ mod service;
 #[cfg(windows)]
 #[path = "acceptance/service_windows.rs"]
 mod service;
+
+#[path = "acceptance/stdio.rs"]
+mod stdio;

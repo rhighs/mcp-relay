@@ -118,19 +118,25 @@ fixed loopback callback port.
 ```sh
 mcp-relay client-config >> ~/.codex/config.toml
 mcp-relay client-config --client claude
+mcp-relay client-config --client claude-desktop
 mcp-relay client-config --client agy
 mcp-relay client-config --client opencode
 ```
 
 On Windows, append the default `client-config` output to `%USERPROFILE%\.codex\config.toml`.
 
+Claude Desktop and other stdio-only MCP clients can connect without embedded tokens by running the
+stdio bridge (`mcp-relay stdio`), which reads the local relay access token from configured storage
+automatically. Pass `--server NAME` (`mcp-relay stdio --server NAME`) to expose one configured
+upstream directly without `NAME__` tool prefixes or `mcp-relay://` resource wrappers.
+
 Any other MCP client or SDK connects to `http://127.0.0.1:7811/mcp` with the header printed by
 `mcp-relay credential-header`. In flat mode (default), tools are prefixed with their server name,
 for example `github__list_issues` and `files__list_directory`.
 
 > [!IMPORTANT]
-> The Codex entry reads the token on each start. Clients that store static headers keep the token in
-> their own config file, so keep those files private.
+> The Codex and Claude Desktop entries read the token on each start. Clients that store static
+> headers keep the token in their own config file, so keep those files private.
 
 ## Progressive disclosure mode
 

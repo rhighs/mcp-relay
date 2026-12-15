@@ -8,4 +8,6 @@ mod progressive;
 mod response;
 mod surface;
 
+pub(crate) use forward::{RelayMeta, forwarded_meta, mirrored, send_direct};
 pub(crate) use gateway::Gateway;
+pub(crate) use surface::Surface;

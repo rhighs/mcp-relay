@@ -369,6 +369,7 @@ async fn auth_status_doctor_diagnostics_client_configs_and_prompt_only_servers_w
     for (client_flag, expected) in [
         ("codex", "[mcp_servers.relay]"),
         ("claude", "claude mcp add --transport http relay"),
+        ("claude-desktop", "\"stdio\""),
         ("agy", "\"serverUrl\""),
         ("opencode", "\"type\": \"remote\""),
     ] {

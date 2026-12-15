@@ -234,6 +234,10 @@ pub(super) async fn client_config(
                 command
             );
         }
+        ClientFormat::ClaudeDesktop => {
+            let value = claude_desktop_config(&binary, home, key_file);
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
         ClientFormat::Agy => {
             let value = serde_json::json!({
                 "mcpServers": {
@@ -285,4 +289,68 @@ fn quote(path: &Path) -> String {
 #[cfg(windows)]
 fn quote(path: &Path) -> String {
     crate::service::quote(&path.to_string_lossy())
+}
+
+fn claude_desktop_config(binary: &Path, home: &Path, key_file: Option<&Path>) -> serde_json::Value {
+    let mut args = vec!["--home".to_owned(), home.to_string_lossy().into_owned()];
+    if let Some(key) = key_file {
+        args.push("--vault-key-file".to_owned());
+        args.push(key.to_string_lossy().into_owned());
+    }
+    args.push("stdio".to_owned());
+
+    serde_json::json!({
+        "mcpServers": {
+            "relay": {
+                "command": binary.to_string_lossy(),
+                "args": args,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn claude_desktop_config_emits_secret_free_stdio_command_and_args() {
+        let binary = Path::new("/usr/local/bin/mcp-relay");
+        let home = Path::new("/tmp/relay-home");
+
+        let plain = claude_desktop_config(binary, home, None);
+        assert_eq!(
+            plain["mcpServers"]["relay"]["command"],
+            "/usr/local/bin/mcp-relay"
+        );
+        assert_eq!(
+            plain["mcpServers"]["relay"]["args"],
+            serde_json::json!(["--home", "/tmp/relay-home", "stdio"])
+        );
+        let plain_text = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_text.contains("Authorization"));
+        assert!(!plain_text.contains("Bearer"));
+        assert!(!plain_text.contains("--vault-key-file"));
+
+        let keyed = claude_desktop_config(binary, home, Some(Path::new("/tmp/relay.key")));
+        assert_eq!(
+            keyed["mcpServers"]["relay"]["command"],
+            "/usr/local/bin/mcp-relay"
+        );
+        assert_eq!(
+            keyed["mcpServers"]["relay"]["args"],
+            serde_json::json!([
+                "--home",
+                "/tmp/relay-home",
+                "--vault-key-file",
+                "/tmp/relay.key",
+                "stdio"
+            ])
+        );
+        let keyed_text = serde_json::to_string(&keyed).unwrap();
+        assert!(!keyed_text.contains("Authorization"));
+        assert!(!keyed_text.contains("Bearer"));
+    }
 }
