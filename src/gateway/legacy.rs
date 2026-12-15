@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::failure::URL_ELICITATION_REQUIRED;
-use super::forward::{Abandon, forward_progress, forwarded_meta, send_direct};
+use super::forward::{Abandon, RelayMeta, forward_progress, forwarded_meta, send_direct};
 use super::parked::{Call, Evict, Key, Parked, STATE_PREFIX, Step};
 use super::surface::Surface;
 use crate::upstream::{ActiveGuard, Ask, Connection, Subscription};
@@ -208,10 +208,10 @@ pub(super) async fn send_legacy(
     });
 
     let (guard, asks) = connection.inbox().enter(capability);
-    let meta = forwarded_meta(&context.meta);
+    let meta = forwarded_meta(&context.meta, RelayMeta::Strip);
     let (Some(key), Some(asks)) = (key, asks) else {
         let _guard = guard;
-        return send_direct(peer, connection.progress(), context, meta, request).await;
+        return Ok(send_direct(peer, connection.progress(), context, meta, request).await?);
     };
 
     let handle = peer

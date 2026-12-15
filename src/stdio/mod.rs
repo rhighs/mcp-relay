@@ -1,33 +1,31 @@
 mod scope;
 
-use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
-    CancelledNotificationParam, ClientConfig, ClientRequest, CompleteRequest,
-    CompleteRequestParams, CompleteResult, GetPromptRequest, GetPromptRequestParams,
-    GetPromptResponse, Implementation, ListPromptsRequest, ListPromptsResult,
-    ListResourceTemplatesRequest, ListResourceTemplatesResult, ListResourcesRequest,
-    ListResourcesResult, ListToolsRequest, ListToolsResult, PaginatedRequestParams,
-    ProgressNotificationParam, ProgressToken, ProtocolVersion, ReadResourceRequest,
-    ReadResourceRequestParams, ReadResourceResponse, RequestId, ServerCapabilities, ServerConfig,
+    CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig,
+    ClientRequest, CompleteRequest, CompleteRequestParams, CompleteResult, GetPromptRequest,
+    GetPromptRequestParams, GetPromptResponse, Implementation, ListPromptsRequest,
+    ListPromptsResult, ListResourceTemplatesRequest, ListResourceTemplatesResult,
+    ListResourcesRequest, ListResourcesResult, ListToolsRequest, ListToolsResult,
+    PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion, ReadResourceRequest,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
     ServerResult,
 };
 use rmcp::service::{
-    NotificationContext, Peer, PeerRequestOptions, RequestContext, RoleClient, RoleServer,
-    RunningService,
+    NotificationContext, Peer, RequestContext, RoleClient, RoleServer, RunningService,
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientHandler, ClientServiceExt, ErrorData, ServerHandler, ServiceError, ServiceExt};
 
-use scope::{Mode, Surface, Target};
+use scope::{Mode, Target};
 
 use crate::config::Config;
-use crate::upstream::{CONNECT_TIMEOUT, Progress, Subscription, client_config, lifecycle};
+use crate::gateway::Surface;
+use crate::upstream::{CONNECT_TIMEOUT, Progress, client_config, lifecycle};
 use crate::vault::Vault;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -157,29 +155,8 @@ impl Bridge {
     ) -> Result<ServerResult, ErrorData> {
         let request = self.mode.wrap_request(request)?;
         let meta = scope::request_meta(&context.meta, &self.mode, Surface::of(context), target);
-        let response = async {
-            let handle = self
-                .peer
-                .send_request_with_option(request, PeerRequestOptions::no_options().with_meta(meta))
-                .await?;
-            let mut abandon = Abandon::new(self.peer.clone(), handle.id.clone());
-            let subscription = context.meta.get_progress_token().map(|token| {
-                (
-                    token,
-                    self.progress.subscribe(handle.progress_token.clone()),
-                )
-            });
-
-            let response = handle.await_response();
-            let result = match subscription {
-                None => response.await,
-                Some((token, mut subscription)) => {
-                    pump(context, token, &mut subscription, response).await
-                }
-            };
-            abandon.disarm();
-            result
-        };
+        let response =
+            crate::gateway::send_direct(&self.peer, &self.progress, context, meta, request);
 
         tokio::select! {
             () = context.ct.cancelled() => Err(relay_error("cancelled", "request cancelled")),
@@ -349,68 +326,6 @@ fn relay_error(tag: &'static str, message: &'static str) -> ErrorData {
 
 fn unexpected_response() -> ErrorData {
     relay_error("unavailable", "unexpected relay response")
-}
-
-async fn pump(
-    context: &RequestContext<RoleServer>,
-    token: ProgressToken,
-    subscription: &mut Subscription,
-    response: impl Future<Output = Result<ServerResult, ServiceError>>,
-) -> Result<ServerResult, ServiceError> {
-    tokio::pin!(response);
-    let mut last = None;
-
-    loop {
-        tokio::select! {
-            biased;
-            Some(update) = subscription.receiver.recv() => {
-                if update.progress.is_finite() && last.is_none_or(|prev| update.progress > prev) {
-                    last = Some(update.progress);
-                    let mut params = ProgressNotificationParam::new(token.clone(), update.progress);
-                    params.total = update.total;
-                    params.message = update.message;
-                    let _ = context.peer.notify_progress(params).await;
-                }
-            }
-            result = &mut response => return result,
-        }
-    }
-}
-
-#[must_use]
-#[derive(Debug)]
-struct Abandon {
-    peer: Peer<RoleClient>,
-    id: Option<RequestId>,
-}
-
-impl Abandon {
-    fn new(peer: Peer<RoleClient>, id: RequestId) -> Self {
-        Self { peer, id: Some(id) }
-    }
-
-    fn disarm(&mut self) {
-        self.id = None;
-    }
-}
-
-impl Drop for Abandon {
-    fn drop(&mut self) {
-        let Some(id) = self.id.take() else {
-            return;
-        };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-
-        let peer = self.peer.clone();
-        runtime.spawn(async move {
-            let reason = Some("request cancelled by stdio client".to_owned());
-            let _ = peer
-                .notify_cancelled(CancelledNotificationParam::new(Some(id), reason))
-                .await;
-        });
-    }
 }
 
 const _: fn() = || {

@@ -1,41 +1,16 @@
 use rmcp::ErrorData;
 use rmcp::model::{
-    ClientCapabilities, ClientRequest, ContentBlock, MetaObject, PaginatedRequestParams,
-    ProtocolVersion, Reference, RequestMetaObject, ResourceContents, ServerResult,
+    ClientCapabilities, ClientRequest, ContentBlock, PaginatedRequestParams, Reference,
+    RequestMetaObject, ResourceContents, ServerResult,
 };
-use rmcp::service::{RequestContext, RoleServer};
 
+use crate::gateway::{RelayMeta, Surface, forwarded_meta, mirrored};
 use crate::naming::{SCHEME, UPSTREAM_SCOPE, parse_resource, prefixed, resource_uri, template_uri};
-
-const LIFECYCLE_PREFIX: &str = "io.modelcontextprotocol/";
-
-const RELAY_PREFIX: &str = "dev.mcp-relay/";
-
-const PROGRESS_TOKEN: &str = "progressToken";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Mode {
     Aggregated,
     Server(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Surface {
-    Modern,
-    Legacy,
-}
-
-impl Surface {
-    pub(super) fn of(context: &RequestContext<RoleServer>) -> Self {
-        if context
-            .protocol_version()
-            .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
-        {
-            Self::Modern
-        } else {
-            Self::Legacy
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,21 +25,15 @@ pub(super) fn request_meta(
     surface: Surface,
     target: Target,
 ) -> RequestMetaObject {
-    let strip_relay = matches!(mode, Mode::Server(_));
-    let kept = meta
-        .iter()
-        .filter(|(key, _)| {
-            !key.starts_with(LIFECYCLE_PREFIX)
-                && key.as_str() != PROGRESS_TOKEN
-                && !(strip_relay && key.starts_with(RELAY_PREFIX))
-        })
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-
-    let mut forwarded = RequestMetaObject(MetaObject(kept));
-    let capabilities = match surface {
-        Surface::Modern => mirrored(meta).unwrap_or_default(),
-        Surface::Legacy => ClientCapabilities::default(),
+    let relay_meta = match mode {
+        Mode::Aggregated => RelayMeta::Keep,
+        Mode::Server(_) => RelayMeta::Strip,
+    };
+    let mut forwarded = forwarded_meta(meta, relay_meta);
+    let capabilities = if surface.is_modern() {
+        mirrored(meta).unwrap_or_default()
+    } else {
+        ClientCapabilities::default()
     };
     forwarded.set_client_capabilities(capabilities);
 
@@ -73,19 +42,6 @@ pub(super) fn request_meta(
     }
 
     forwarded
-}
-
-fn mirrored(meta: &RequestMetaObject) -> Option<ClientCapabilities> {
-    let declared = meta.client_capabilities()?;
-    let mut capabilities = ClientCapabilities::default();
-    capabilities.elicitation = declared.elicitation;
-    capabilities.sampling = declared.sampling;
-    capabilities.roots = declared.roots;
-
-    let any = capabilities.elicitation.is_some()
-        || capabilities.sampling.is_some()
-        || capabilities.roots.is_some();
-    any.then_some(capabilities)
 }
 
 impl Mode {

@@ -21,6 +21,12 @@ const RELAY_PREFIX: &str = "dev.mcp-relay/";
 
 const PROGRESS_TOKEN: &str = "progressToken";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayMeta {
+    Keep,
+    Strip,
+}
+
 pub(super) async fn send(
     peer: &Peer<RoleClient>,
     connection: &Connection,
@@ -33,7 +39,7 @@ pub(super) async fn send(
         return send_legacy(peer, connection, parked, key, context, request).await;
     }
 
-    let mut meta = forwarded_meta(&context.meta);
+    let mut meta = forwarded_meta(&context.meta, RelayMeta::Strip);
     let capabilities = if Surface::of(context).is_modern() {
         mirrored(&context.meta).unwrap_or_default()
     } else {
@@ -41,16 +47,16 @@ pub(super) async fn send(
     };
     meta.set_client_capabilities(capabilities);
 
-    send_direct(peer, connection.progress(), context, meta, request).await
+    Ok(send_direct(peer, connection.progress(), context, meta, request).await?)
 }
 
-pub(super) async fn send_direct(
+pub(crate) async fn send_direct(
     peer: &Peer<RoleClient>,
     progress: &Progress,
     context: &RequestContext<RoleServer>,
     meta: RequestMetaObject,
     request: ClientRequest,
-) -> Result<ServerResult> {
+) -> Result<ServerResult, ServiceError> {
     let handle = peer
         .send_request_with_option(request, PeerRequestOptions::no_options().with_meta(meta))
         .await?;
@@ -68,7 +74,7 @@ pub(super) async fn send_direct(
     };
 
     abandon.disarm();
-    Ok(result?)
+    result
 }
 
 async fn pump(
@@ -158,13 +164,13 @@ pub(super) fn modern(peer: &Peer<RoleClient>) -> bool {
     })
 }
 
-pub(super) fn forwarded_meta(meta: &RequestMetaObject) -> RequestMetaObject {
+pub(crate) fn forwarded_meta(meta: &RequestMetaObject, relay_meta: RelayMeta) -> RequestMetaObject {
     let kept = meta
         .iter()
         .filter(|(key, _)| {
             !key.starts_with(LIFECYCLE_PREFIX)
-                && !key.starts_with(RELAY_PREFIX)
                 && key.as_str() != PROGRESS_TOKEN
+                && !(relay_meta == RelayMeta::Strip && key.starts_with(RELAY_PREFIX))
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
@@ -172,7 +178,7 @@ pub(super) fn forwarded_meta(meta: &RequestMetaObject) -> RequestMetaObject {
     RequestMetaObject(MetaObject(kept))
 }
 
-pub(super) fn mirrored(meta: &RequestMetaObject) -> Option<ClientCapabilities> {
+pub(crate) fn mirrored(meta: &RequestMetaObject) -> Option<ClientCapabilities> {
     let declared = meta.client_capabilities()?;
 
     let mut capabilities = ClientCapabilities::default();
@@ -223,10 +229,14 @@ mod tests {
 
     #[test]
     fn lifecycle_progress_and_relay_keys_are_stripped_before_forwarding() {
-        let forwarded = forwarded_meta(&downstream_meta(serde_json::json!({})));
-        let keys: Vec<_> = forwarded.keys().cloned().collect();
+        let meta = downstream_meta(serde_json::json!({}));
+        let stripped = forwarded_meta(&meta, RelayMeta::Strip);
+        let stripped_keys: Vec<_> = stripped.keys().cloned().collect();
+        assert_eq!(stripped_keys, ["traceparent"]);
 
-        assert_eq!(keys, ["traceparent"]);
+        let kept = forwarded_meta(&meta, RelayMeta::Keep);
+        let kept_keys: Vec<_> = kept.keys().cloned().collect();
+        assert_eq!(kept_keys, ["dev.mcp-relay/upstream", "traceparent"]);
     }
 
     #[test]
