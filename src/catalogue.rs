@@ -34,7 +34,7 @@ where
         }
         items.extend(page.items);
 
-        let Some(next) = page.cursor else {
+        let Some(next) = page.cursor.filter(|cursor| !cursor.is_empty()) else {
             return Ok(items);
         };
         if !seen.insert(next.clone()) {
@@ -47,6 +47,13 @@ where
 }
 
 pub(crate) async fn tools(peer: &Peer<RoleClient>) -> Result<Vec<Tool>> {
+    if peer
+        .peer_info()
+        .is_none_or(|info| info.capabilities.tools.is_none())
+    {
+        return Ok(Vec::new());
+    }
+
     collect(|request| async move {
         let result = peer.list_tools(request).await?;
         Ok(Page {
@@ -147,5 +154,15 @@ mod tests {
         .await
         .unwrap();
         assert!(empty.is_empty());
+
+        let blank_cursor = collect(|_| async {
+            Ok(Page {
+                items: vec![1_u8],
+                cursor: Some(String::new()),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(blank_cursor, [1]);
     }
 }

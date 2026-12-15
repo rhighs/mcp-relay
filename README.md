@@ -105,7 +105,9 @@ through `PATH` and `PATHEXT`, so `.cmd` shims work:
 mcp-relay add files --command npx -- -y @modelcontextprotocol/server-filesystem C:\Users\me\notes
 ```
 
-Use `mcp-relay list` and `mcp-relay remove NAME` to manage servers.
+Use `mcp-relay list`, `mcp-relay auth status`, and `mcp-relay remove NAME` to manage servers and
+credentials. Pass `--redirect-port PORT` to `mcp-relay auth login` when an OAuth provider requires a
+fixed loopback callback port.
 
 > [!TIP]
 > Secret prompts are masked. In scripts, pipe the secret in with `auth set NAME --stdin`.
@@ -115,20 +117,51 @@ Use `mcp-relay list` and `mcp-relay remove NAME` to manage servers.
 
 ```sh
 mcp-relay client-config >> ~/.codex/config.toml
-
-claude mcp add --transport http relay http://127.0.0.1:7811/mcp \
-  --header "Authorization: $(mcp-relay credential-header | jq -r .Authorization)"
+mcp-relay client-config --client claude
+mcp-relay client-config --client agy
+mcp-relay client-config --client opencode
 ```
 
-On Windows, append the `client-config` output to `%USERPROFILE%\.codex\config.toml`.
+On Windows, append the default `client-config` output to `%USERPROFILE%\.codex\config.toml`.
 
 Any other MCP client or SDK connects to `http://127.0.0.1:7811/mcp` with the header printed by
-`mcp-relay credential-header`. Tools are prefixed with their server name, for example
-`github__list_issues` and `files__list_directory`.
+`mcp-relay credential-header`. In flat mode (default), tools are prefixed with their server name,
+for example `github__list_issues` and `files__list_directory`.
 
 > [!IMPORTANT]
-> The Codex entry reads the token from the vault on each start. The Claude Code entry stores the
-> token in Claude's config, so keep that file private.
+> The Codex entry reads the token on each start. Clients that store static headers keep the token in
+> their own config file, so keep those files private.
+
+## Progressive disclosure mode
+
+When you connect many MCP servers, flat mode sends every upstream tool schema to every agent on
+connect. Progressive disclosure mode replaces the flat `tools/list` catalogue with two main
+meta-tools so agents discover servers and load full JSON schemas only for the tools they need:
+
+- `search_tools` — list configured servers, search tools with compact parameter signatures, or
+  inspect full JSON schemas on demand (`tool`, `tools`, or `include_schema: true`).
+- `execute_tool` — execute any upstream tool (`server` + `tool`, or `server__tool`) through the
+  relay's full forwarding pipeline.
+
+Everything is configurable and toggleable in `config.toml` or via `mcp-relay config set`:
+
+```sh
+mcp-relay config set disclosure progressive
+mcp-relay config set progressive.search_tool search_tools
+mcp-relay config set progressive.execute_tool execute_tool
+mcp-relay config set progressive.expose_list_servers true
+mcp-relay config set progressive.expose_describe_tool true
+mcp-relay config set progressive.allow_direct_calls false
+mcp-relay config set progressive.pinned_tools endurance__ticket_get
+mcp-relay config set upstreams.endurance.disclosure flat
+mcp-relay config set upstreams.vercel.enabled false
+mcp-relay config show
+mcp-relay service restart
+```
+
+You can also toggle it via `mcp-relay init --disclosure progressive` (or `flat`), or override it
+for a single foreground run with `mcp-relay serve --disclosure progressive`. Scoped list requests
+(`dev.mcp-relay/upstream`) and `mcp-relay run` continue to work in all modes.
 
 ## Call tools from a shell
 

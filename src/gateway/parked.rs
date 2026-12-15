@@ -202,11 +202,8 @@ fn expired() -> ErrorData {
 }
 
 fn random_state() -> Result<String, ErrorData> {
-    let mut bytes = [0_u8; STATE_TOKEN_BYTES];
-    getrandom::fill(&mut bytes)
+    let hex = crate::storage::random_hex_bytes(STATE_TOKEN_BYTES)
         .map_err(|_| ErrorData::internal_error("secure random source unavailable", None))?;
-
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(format!("{STATE_PREFIX}{hex}"))
 }
 

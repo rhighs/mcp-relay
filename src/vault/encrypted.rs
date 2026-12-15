@@ -51,8 +51,10 @@ impl EncryptedVault {
         let key = match key_file {
             Some(path) => {
                 let bytes = Zeroizing::new(crate::storage::read_private(path).await?);
-                <[u8; KEY_LENGTH]>::try_from(bytes.as_slice())
-                    .context("vault key must contain exactly 32 raw bytes")?
+                Zeroizing::new(
+                    <[u8; KEY_LENGTH]>::try_from(bytes.as_slice())
+                        .context("vault key must contain exactly 32 raw bytes")?,
+                )
             }
             None => {
                 #[cfg(any(target_os = "macos", windows))]
@@ -67,7 +69,7 @@ impl EncryptedVault {
 
         Ok(Self {
             directory: home.join("vault"),
-            key: Arc::new(Zeroizing::new(key)),
+            key: Arc::new(key),
         })
     }
 
@@ -150,20 +152,19 @@ impl EncryptedVault {
 }
 
 pub(crate) async fn keygen(path: &Path) -> Result<()> {
-    if tokio::fs::try_exists(path).await? {
-        bail!("key file already exists; refusing to overwrite");
-    }
-
     let mut key = Zeroizing::new([0_u8; KEY_LENGTH]);
     getrandom::fill(key.as_mut())
         .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
 
-    crate::storage::write_private(path, key.as_ref()).await
+    crate::storage::write_private_new(path, key.as_ref()).await
 }
 
 pub(crate) fn has_encrypted_entries(home: &Path) -> Result<bool> {
-    let directory = home.join("vault");
-    let entries = match std::fs::read_dir(&directory) {
+    directory_has_encrypted_entries(&home.join("vault"))
+}
+
+fn directory_has_encrypted_entries(directory: &Path) -> Result<bool> {
+    let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
@@ -183,20 +184,23 @@ pub(crate) fn has_encrypted_entries(home: &Path) -> Result<bool> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn platform_key(account: &str, directory: &Path) -> Result<[u8; KEY_LENGTH]> {
+fn platform_key(account: &str, directory: &Path) -> Result<Zeroizing<[u8; KEY_LENGTH]>> {
     let entry = keyring::Entry::new("to.superaligned.mcp-relay.vault", account)?;
 
     match entry.get_secret() {
         Ok(bytes) => {
-            <[u8; KEY_LENGTH]>::try_from(bytes.as_slice()).context("invalid stored vault key")
+            let bytes = Zeroizing::new(bytes);
+            let key = <[u8; KEY_LENGTH]>::try_from(bytes.as_slice())
+                .context("invalid stored vault key")?;
+            Ok(Zeroizing::new(key))
         }
         Err(keyring::Error::NoEntry) => {
             refuse_key_for_existing_entries(account, directory)?;
 
-            let mut key = [0_u8; KEY_LENGTH];
-            getrandom::fill(&mut key)
+            let mut key = Zeroizing::new([0_u8; KEY_LENGTH]);
+            getrandom::fill(key.as_mut())
                 .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
-            entry.set_secret(&key)?;
+            entry.set_secret(key.as_ref())?;
 
             Ok(key)
         }
@@ -206,30 +210,18 @@ fn platform_key(account: &str, directory: &Path) -> Result<[u8; KEY_LENGTH]> {
 
 #[cfg(any(target_os = "macos", windows, test))]
 fn refuse_key_for_existing_entries(account: &str, directory: &Path) -> Result<()> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-
-    for entry in entries {
-        if entry?
-            .path()
-            .extension()
-            .is_some_and(|extension| extension == "enc")
-        {
-            bail!(
-                "no stored vault key exists for {account}, but {} already holds encrypted credentials; use the exact --home spelling the vault was created with",
-                directory.display()
-            );
-        }
+    if directory_has_encrypted_entries(directory)? {
+        bail!(
+            "no stored vault key exists for {account}, but {} already holds encrypted credentials; use the exact --home spelling the vault was created with",
+            directory.display()
+        );
     }
 
     Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn platform_key(_account: &str, _directory: &Path) -> Result<[u8; KEY_LENGTH]> {
+fn platform_key(_account: &str, _directory: &Path) -> Result<Zeroizing<[u8; KEY_LENGTH]>> {
     bail!(
         "vault key file required on this platform; create one with mcp-relay keygen and pass --vault-key-file or set MCP_RELAY_VAULT_KEY_FILE"
     )

@@ -69,14 +69,20 @@ impl Item for ResourceTemplate {
 
 #[derive(Debug)]
 pub(super) struct Target {
-    name: String,
-    connection: Connection,
+    pub(super) name: String,
+    pub(super) connection: Connection,
 }
 
 #[derive(Debug)]
 pub(super) enum Targets {
     All(Vec<Target>),
     One(Target),
+}
+
+#[derive(Debug)]
+pub(super) struct Collected<T> {
+    pub(super) batches: BTreeMap<String, Vec<T>>,
+    pub(super) unavailable: Vec<String>,
 }
 
 pub(super) fn targets(
@@ -105,12 +111,12 @@ pub(super) fn targets(
     }))
 }
 
-pub(super) async fn aggregate<T: Item>(
+pub(super) async fn collect<T: Item>(
     targets: Targets,
     vault: &Vault,
     timeout: Duration,
     surface: Surface,
-) -> Result<Vec<T>, ErrorData> {
+) -> Result<Collected<T>, ErrorData> {
     let limit = timeout.min(UPSTREAM_TIMEOUT);
     let (entries, scoped) = match targets {
         Targets::All(entries) => (entries, false),
@@ -135,6 +141,7 @@ pub(super) async fn aggregate<T: Item>(
     }
 
     let mut batches = BTreeMap::new();
+    let mut unavailable = Vec::new();
     while let Some(joined) = fetches.join_next().await {
         let (name, fetched) = joined
             .map_err(|_| Relay::Unavailable.error("upstream unavailable; run mcp-relay doctor"))?;
@@ -146,11 +153,28 @@ pub(super) async fn aggregate<T: Item>(
             Err(error) if scoped => {
                 return Err(classify(&error, &name, surface, Scope::General));
             }
-            Err(_) => tracing::warn!(upstream = name, "catalogue unavailable"),
+            Err(_) => {
+                tracing::warn!(upstream = name, "catalogue unavailable");
+                unavailable.push(name);
+            }
         }
     }
 
-    Ok(merge(batches))
+    unavailable.sort();
+    Ok(Collected {
+        batches,
+        unavailable,
+    })
+}
+
+pub(super) async fn aggregate<T: Item>(
+    targets: Targets,
+    vault: &Vault,
+    timeout: Duration,
+    surface: Surface,
+) -> Result<Vec<T>, ErrorData> {
+    let collected = collect(targets, vault, timeout, surface).await?;
+    Ok(merge(collected.batches))
 }
 
 fn merge<T: Item>(batches: BTreeMap<String, Vec<T>>) -> Vec<T> {
@@ -195,6 +219,8 @@ mod tests {
                 let upstream = crate::config::Upstream::Stdio {
                     command: "fixture".into(),
                     args: Vec::new(),
+                    enabled: true,
+                    disclosure: crate::config::UpstreamDisclosure::Inherit,
                 };
                 (name.to_owned(), Connection::new(upstream))
             })

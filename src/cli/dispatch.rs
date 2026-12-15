@@ -5,10 +5,17 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
-use super::args::{Cli, Command, ServiceCommand};
+use super::args::{Cli, Command, ConfigCommand, DisclosureMode, ServiceCommand};
 use super::commands;
-use crate::config::{Config, Credentials};
+use crate::config::{Config, Credentials, Disclosure};
 use crate::vault::Vault;
+
+fn disclosure_mode(mode: DisclosureMode) -> Disclosure {
+    match mode {
+        DisclosureMode::Flat => Disclosure::Flat,
+        DisclosureMode::Progressive => Disclosure::Progressive,
+    }
+}
 
 pub(crate) async fn run() -> Result<ExitCode> {
     let cli = match Cli::try_parse() {
@@ -17,7 +24,13 @@ pub(crate) async fn run() -> Result<ExitCode> {
     };
 
     let home = resolve_home(cli.home)?;
-    let background = matches!(cli.command, Command::Serve { background: true }) && cfg!(windows);
+    let background = matches!(
+        cli.command,
+        Command::Serve {
+            background: true,
+            ..
+        }
+    ) && cfg!(windows);
 
     init_tracing(if background {
         crate::console::detach();
@@ -43,6 +56,9 @@ pub(crate) async fn run() -> Result<ExitCode> {
         Command::Init { .. }
             | Command::Add { .. }
             | Command::Remove { .. }
+            | Command::Config {
+                command: ConfigCommand::Set { .. }
+            }
             | Command::Service {
                 command: ServiceCommand::Install { vault: true }
             }
@@ -62,22 +78,35 @@ pub(crate) async fn run() -> Result<ExitCode> {
             };
             crate::update::run(&home, version.as_deref(), mode).await
         }
-        Command::Init { listen, vault } => {
+        Command::Init {
+            listen,
+            vault,
+            disclosure,
+        } => {
             let storage = (vault || key_file.is_some()).then_some(Credentials::Vault);
-            commands::init(&home, key_file, listen, storage).await
-        }
-        Command::Serve { .. } => crate::server::run(&home, key_file)
+            commands::init(
+                &home,
+                key_file,
+                listen,
+                storage,
+                disclosure.map(disclosure_mode),
+            )
             .await
-            .inspect_err(|err| {
-                if background {
-                    tracing::error!("{err:#}");
-                }
-            }),
+        }
+        Command::Serve { disclosure, .. } => {
+            crate::server::run(&home, key_file, disclosure.map(disclosure_mode))
+                .await
+                .inspect_err(|err| {
+                    if background {
+                        tracing::error!("{err:#}");
+                    }
+                })
+        }
         Command::Keygen { out } => crate::vault::keygen(&out).await,
         Command::Service { command } => match command {
             ServiceCommand::Install { vault } => {
                 if vault {
-                    commands::init(&home, key_file, None, Some(Credentials::Vault)).await?;
+                    commands::init(&home, key_file, None, Some(Credentials::Vault), None).await?;
                 }
                 crate::service::install(&home, key_file).await
             }
@@ -104,7 +133,11 @@ pub(crate) async fn run() -> Result<ExitCode> {
             }
             Ok(())
         }
-        Command::ClientConfig => commands::client_config(&home, key_file).await,
+        Command::Config { command } => match command {
+            ConfigCommand::Show => commands::config_show(&home).await,
+            ConfigCommand::Set { key, value } => commands::config_set(&home, &key, &value).await,
+        },
+        Command::ClientConfig { client } => commands::client_config(&home, key_file, client).await,
         Command::CredentialHeader => commands::credential_header(&home, key_file).await,
     };
 

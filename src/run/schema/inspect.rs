@@ -25,10 +25,14 @@ impl Kind {
 fn primary(schema: &Value) -> Option<&str> {
     match schema.get("type") {
         Some(Value::String(kind)) => Some(kind),
-        Some(Value::Array(kinds)) => kinds
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|kind| *kind != "null"),
+        Some(Value::Array(kinds)) => {
+            let mut non_null = kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|kind| *kind != "null");
+            let first = non_null.next()?;
+            non_null.next().is_none().then_some(first)
+        }
         _ => None,
     }
 }
@@ -122,8 +126,13 @@ pub(super) fn flaggable(name: &str) -> bool {
 }
 
 pub(super) fn secret(schema: &Value) -> bool {
-    schema.get("writeOnly") == Some(&Value::Bool(true))
+    if schema.get("writeOnly") == Some(&Value::Bool(true))
         || schema.get("format").and_then(Value::as_str) == Some("password")
+    {
+        return true;
+    }
+
+    nullable(schema).is_some_and(secret)
 }
 
 pub(super) fn properties(schema: &JsonObject) -> Vec<(&str, &Value)> {
@@ -336,5 +345,15 @@ mod tests {
             Value::Object(flags),
             json!({"label": "12345", "tags": ["a", "b"], "either": 7})
         );
+
+        let multi = json!({"type": "object", "properties": {
+            "id": {"type": ["integer", "string"]},
+            "token": {"anyOf": [{"type": "string", "writeOnly": true}, {"type": "null"}]}
+        }});
+        assert_eq!(
+            flags_of(multi.clone(), &["--id", "ABC-123"]).unwrap()["id"],
+            json!("ABC-123")
+        );
+        assert!(flags_of(multi, &["--token", "hunter2"]).is_err());
     }
 }

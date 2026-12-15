@@ -7,7 +7,7 @@ use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
 use crate::config::{Auth, Config, Credentials, Upstream};
-use crate::vault::Vault;
+use crate::vault::{CREDENTIALS_FILE, Vault};
 
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 
@@ -40,6 +40,8 @@ pub(crate) enum AuthCommand {
         client_id: Option<String>,
         #[arg(long)]
         scope: Vec<String>,
+        #[arg(long)]
+        redirect_port: Option<u16>,
     },
     #[command(
         about = "Store a bearer token or stdio environment secret from a masked prompt or stdin"
@@ -53,6 +55,8 @@ pub(crate) enum AuthCommand {
     },
     #[command(about = "Delete local credentials; provider-side grants are not revoked")]
     Logout { name: String },
+    #[command(about = "Show stored credential status for configured servers without secrets")]
+    Status,
 }
 
 enum SecretSource {
@@ -65,7 +69,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
     let vault = Vault::open(home, config.credentials, key_file).await?;
 
     let _guard = match &command {
-        AuthCommand::Login { .. } => None,
+        AuthCommand::Login { .. } | AuthCommand::Status => None,
         AuthCommand::Set { name, .. } | AuthCommand::Logout { name } => {
             Some(vault.lock(name, crate::storage::LOCK_WAIT).await?)
         }
@@ -76,7 +80,8 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
             name,
             client_id,
             scope,
-        } => crate::login::login(home, vault, &name, client_id, scope).await,
+            redirect_port,
+        } => crate::login::login(&config, vault, &name, client_id, scope, redirect_port).await,
         AuthCommand::Logout { name } => {
             if !config.upstreams.contains_key(&name) {
                 bail!("unknown server {name}; run mcp-relay list to see configured servers");
@@ -93,6 +98,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
             };
             set(&config, &vault, name, env, source).await
         }
+        AuthCommand::Status => status(&config, &vault).await,
     }
 }
 
@@ -109,9 +115,8 @@ async fn set(
 
     let binding = match upstream {
         Upstream::Http {
-            url,
-            auth: Auth::Bearer,
-        } if env.is_none() => format!("{name}|{url}"),
+            auth: Auth::Bearer, ..
+        } if env.is_none() => upstream.binding(&name)?,
         Upstream::Stdio { .. } if env.is_some() => upstream.binding(&name)?,
         _ => bail!(
             "credential target does not match server {name}; use --auth bearer for HTTP servers or --env VARIABLE for stdio servers"
@@ -126,9 +131,12 @@ async fn set(
     if secret.is_empty() || secret.chars().any(char::is_control) {
         bail!("secret is empty or contains control characters");
     }
+    if env.is_none() && secret.chars().any(char::is_whitespace) {
+        bail!("bearer token cannot contain whitespace");
+    }
 
     if let Some(key) = env {
-        let bytes = vault.read(&name, &binding).await?;
+        let bytes = vault.read_json(&name, &binding).await?;
         let mut variables: BTreeMap<String, String> = match bytes {
             Some(bytes) => serde_json::from_slice(&bytes)?,
             None => BTreeMap::new(),
@@ -142,9 +150,95 @@ async fn set(
 
     match vault.storage() {
         Credentials::Vault => println!("Credential encrypted. Restart the relay."),
-        Credentials::File => println!("Credential saved to credentials.json. Restart the relay."),
+        Credentials::File => {
+            println!("Credential saved to {CREDENTIALS_FILE}. Restart the relay.")
+        }
     }
     Ok(())
+}
+
+async fn status(config: &Config, vault: &Vault) -> Result<()> {
+    for (name, upstream) in &config.upstreams {
+        let binding = upstream.binding(name)?;
+        let summary = match upstream {
+            Upstream::Http {
+                auth: Auth::None, ..
+            } => "no auth required".to_owned(),
+            Upstream::Http {
+                auth: Auth::Bearer, ..
+            } => match vault.read_string(name, &binding).await {
+                Ok(Some(_)) => "bearer token stored".to_owned(),
+                Ok(None) => format!("missing bearer token (run mcp-relay auth set {name})"),
+                Err(_) => format!("invalid credential (run mcp-relay auth set {name})"),
+            },
+            Upstream::Http {
+                auth: Auth::Oauth, ..
+            } => match vault.read_json(name, &binding).await {
+                Ok(Some(bytes)) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    Ok(value) => describe_oauth_status(name, &value),
+                    Err(_) => format!("invalid credential (run mcp-relay auth login {name})"),
+                },
+                Ok(None) => format!("not logged in (run mcp-relay auth login {name})"),
+                Err(_) => format!("invalid credential (run mcp-relay auth login {name})"),
+            },
+            Upstream::Stdio { .. } => match vault.read_json(name, &binding).await {
+                Ok(Some(bytes)) => match serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
+                {
+                    Ok(vars) if !vars.is_empty() => {
+                        let keys: Vec<&str> = vars.keys().map(String::as_str).collect();
+                        format!("env secrets: {}", keys.join(", "))
+                    }
+                    _ => "no env secrets".to_owned(),
+                },
+                Ok(None) => "no env secrets".to_owned(),
+                Err(_) => "invalid env credential".to_owned(),
+            },
+        };
+        println!(
+            "{name:20} {:6} {:7} {summary}",
+            upstream.kind(),
+            upstream.auth_label()
+        );
+    }
+
+    Ok(())
+}
+
+fn describe_oauth_status(name: &str, value: &serde_json::Value) -> String {
+    let Some(token) = value
+        .get("token_response")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return format!("incomplete oauth state (run mcp-relay auth login {name})");
+    };
+    let refreshable = token
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| !token.is_empty());
+    let expired = token
+        .get("expires_in")
+        .and_then(serde_json::Value::as_u64)
+        .zip(
+            value
+                .get("token_received_at")
+                .and_then(serde_json::Value::as_u64),
+        )
+        .zip(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|duration| duration.as_secs()),
+        )
+        .is_some_and(|((expires_in, received_at), now)| {
+            received_at.saturating_add(expires_in) <= now
+        });
+
+    match (expired, refreshable) {
+        (true, true) => "oauth token expired (refreshable)".to_owned(),
+        (true, false) => format!("oauth token expired (run mcp-relay auth login {name})"),
+        (false, true) => "oauth token stored (refreshable)".to_owned(),
+        (false, false) => "oauth token stored".to_owned(),
+    }
 }
 
 async fn read_secret(source: SecretSource) -> Result<Zeroizing<String>> {

@@ -72,6 +72,8 @@ fn parse_wrapped(uri: &str) -> Result<(String, String), ErrorData> {
     let host = parsed
         .host_str()
         .ok_or_else(|| ErrorData::invalid_params("resource upstream missing", None))?;
+    crate::config::valid_name(host)
+        .map_err(|_| ErrorData::invalid_params("invalid resource upstream", None))?;
     let pairs: Vec<_> = parsed.query_pairs().collect();
     if pairs.len() != 1 || pairs[0].0 != "uri" {
         return Err(ErrorData::invalid_params("resource URI missing", None));
@@ -155,6 +157,8 @@ mod tests {
             "mcp-relay://UP/raw/x",
             "mcp-relay:///raw/x",
             "mcp-relay://up/rawx",
+            "mcp-relay://a_b/?uri=file:///x",
+            "mcp-relay://127.0.0.1/?uri=file:///x",
         ] {
             assert!(parse_resource(uri).is_err(), "{uri}");
         }

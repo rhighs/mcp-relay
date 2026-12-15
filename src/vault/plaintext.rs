@@ -34,7 +34,7 @@ impl PlaintextStore {
         .await
     }
 
-    pub(super) async fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    pub(super) async fn read_string(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         crate::config::valid_name(name)?;
 
         let entries = self.load_entries().await?;
@@ -44,8 +44,21 @@ impl PlaintextStore {
 
         match value {
             Value::String(text) => Ok(Some(Zeroizing::new(text.as_bytes().to_vec()))),
+            _ => bail!("expected string credential for {name} in {CREDENTIALS_FILE}"),
+        }
+    }
+
+    pub(super) async fn read_json(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        crate::config::valid_name(name)?;
+
+        let entries = self.load_entries().await?;
+        let Some(value) = entries.get(name) else {
+            return Ok(None);
+        };
+
+        match value {
             Value::Object(_) => Ok(Some(Zeroizing::new(serde_json::to_vec(value)?))),
-            _ => bail!("invalid credential entry for {name} in {CREDENTIALS_FILE}"),
+            _ => bail!("expected JSON object credential for {name} in {CREDENTIALS_FILE}"),
         }
     }
 
@@ -119,7 +132,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = PlaintextStore::new(directory.path());
 
-        assert!(store.read("endurance").await.unwrap().is_none());
+        assert!(store.read_string("endurance").await.unwrap().is_none());
 
         store
             .write_string("endurance", b"bearer-token-123")
@@ -146,12 +159,19 @@ mod tests {
         assert_eq!(parsed["stdio-server"]["API_KEY"], "secret-env");
 
         assert_eq!(
-            store.read("endurance").await.unwrap().unwrap().as_slice(),
+            store
+                .read_string("endurance")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_slice(),
             b"bearer-token-123"
         );
+        assert!(store.read_json("endurance").await.is_err());
+        assert!(store.read_string("stdio-server").await.is_err());
         assert_eq!(
             store
-                .read("json-like-bearer")
+                .read_string("json-like-bearer")
                 .await
                 .unwrap()
                 .unwrap()
@@ -160,7 +180,7 @@ mod tests {
         );
         let stdio: BTreeMap<String, String> = serde_json::from_slice(
             store
-                .read("stdio-server")
+                .read_json("stdio-server")
                 .await
                 .unwrap()
                 .unwrap()
@@ -171,15 +191,15 @@ mod tests {
 
         store.remove("endurance").await.unwrap();
         store.remove("endurance").await.unwrap();
-        assert!(store.read("endurance").await.unwrap().is_none());
-        assert!(store.read("stdio-server").await.unwrap().is_some());
+        assert!(store.read_string("endurance").await.unwrap().is_none());
+        assert!(store.read_json("stdio-server").await.unwrap().is_some());
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
 
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(store.read("stdio-server").await.is_err());
+            assert!(store.read_json("stdio-server").await.is_err());
         }
     }
 
@@ -205,7 +225,7 @@ mod tests {
             let name = format!("server-{index}");
             let expected = format!("token-{index}");
             assert_eq!(
-                store.read(&name).await.unwrap().unwrap().as_slice(),
+                store.read_string(&name).await.unwrap().unwrap().as_slice(),
                 expected.as_bytes()
             );
         }
@@ -224,7 +244,7 @@ mod tests {
             .write_json("vercel", &serde_json::json!({"access_token": "tok"}))
             .await
             .unwrap();
-        assert!(store.read("vercel").await.unwrap().is_some());
+        assert!(store.read_json("vercel").await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -235,7 +255,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(store.read("bad").await.is_err());
+        assert!(store.read_string("bad").await.is_err());
+        assert!(store.read_json("bad").await.is_err());
         assert!(
             store
                 .write_json("bad", &serde_json::json!("not-an-object"))

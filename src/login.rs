@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::Path;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -49,22 +49,27 @@ struct PendingLogin {
 }
 
 pub(crate) async fn login(
-    home: &Path,
+    config: &Config,
     vault: Vault,
     name: &str,
     client_id: Option<String>,
     scopes: Vec<String>,
+    redirect_port: Option<u16>,
 ) -> Result<()> {
-    let config = Config::load(home).await?;
-    let Some(Upstream::Http {
-        url,
-        auth: Auth::Oauth,
-    }) = config.upstreams.get(name)
+    let Some(
+        upstream @ Upstream::Http {
+            url,
+            auth: Auth::Oauth,
+            ..
+        },
+    ) = config.upstreams.get(name)
     else {
         bail!("server {name} is not an HTTP OAuth upstream; add it with --url and --auth oauth");
     };
+    let binding = upstream.binding(name)?;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, redirect_port.unwrap_or(0));
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let redirect = format!("http://{}/callback", listener.local_addr()?);
     let pending = start_authorization(url, &redirect, client_id, scopes).await?;
 
@@ -86,7 +91,7 @@ pub(crate) async fn login(
         .load()
         .await?
         .context("OAuth returned no credentials")?;
-    let destination = OAuthStore::new(vault.clone(), name, url);
+    let destination = OAuthStore::new(vault.clone(), name, binding);
 
     let _guard = vault.lock(name, crate::storage::LOCK_WAIT).await?;
     destination.save(credentials).await?;
@@ -101,6 +106,11 @@ async fn start_authorization(
     client_id: Option<String>,
     scopes: Vec<String>,
 ) -> Result<PendingLogin> {
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let challenge = crate::upstream::probe_oauth_challenge(&http, url).await;
+
     let mut manager = AuthorizationManager::new(url).await?;
     let staging = InMemoryCredentialStore::new();
     manager.set_credential_store(staging.clone());
@@ -109,6 +119,9 @@ async fn start_authorization(
     let mut request = AuthorizationRequest::new(redirect)
         .with_client_name("mcp-relay")
         .with_initial_scope_selection();
+    if let Some(challenge) = challenge {
+        request = request.with_challenge(challenge);
+    }
     if let Some(client_id) = client_id {
         request = request.with_preregistered_client(client_id);
     }
@@ -219,7 +232,8 @@ async fn callback(
     };
 
     let callback_url = format!("{redirect}?{query}");
-    if oauth.handle_callback_url(&callback_url).await.is_err() {
+    if let Err(error) = oauth.handle_callback_url(&callback_url).await {
+        tracing::warn!(error = %error, "OAuth callback failed");
         let _ = sender.try_send(Err(rejection(&query)));
         return (
             StatusCode::BAD_REQUEST,

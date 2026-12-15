@@ -4,17 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Config;
+use crate::config::{Config, Disclosure};
 use crate::gateway::Gateway;
 
 pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
@@ -25,8 +25,15 @@ const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
 const BIND_POLL: Duration = Duration::from_millis(100);
 
-pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
-    let config = Config::load(home).await?;
+pub(crate) async fn run(
+    home: &Path,
+    key_file: Option<&Path>,
+    disclosure: Option<Disclosure>,
+) -> Result<()> {
+    let mut config = Config::load(home).await?;
+    if let Some(mode) = disclosure {
+        config.disclosure = mode;
+    }
     let vault = crate::vault::Vault::open(home, config.credentials, key_file).await?;
     let token_bytes = crate::relay::access_token(&vault).await?;
     let token = Arc::<str>::from(std::str::from_utf8(&token_bytes)?);
@@ -39,7 +46,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
             let gateway = gateway.clone();
             move || Ok(gateway.clone())
         },
-        LocalSessionManager::default().into(),
+        NeverSessionManager::default().into(),
         StreamableHttpServerConfig::default()
             .with_cancellation_token(mcp_stop.child_token())
             .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
@@ -50,7 +57,6 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let router = axum::Router::new()
         .nest_service("/mcp", service)
         .route("/health", axum::routing::get(|| async { "ok" }))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn_with_state(token, authorize));
 
     let listener = bind(config.listen).await?;
@@ -145,14 +151,14 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
         .headers()
         .get("host")
         .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            request
+                .uri()
+                .authority()
+                .map(axum::http::uri::Authority::as_str)
+        })
         .unwrap_or_default();
-    let host_allowed = host == "localhost"
-        || host.starts_with("localhost:")
-        || host == "127.0.0.1"
-        || host.starts_with("127.0.0.1:")
-        || host == "[::1]"
-        || host.starts_with("[::1]:");
-    if !host_allowed {
+    if !allowed_host(host) {
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -167,6 +173,26 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
     }
 
     next.run(request).await
+}
+
+fn allowed_host(value: &str) -> bool {
+    let Ok(authority) = value.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    if authority.as_str().contains('@') {
+        return false;
+    }
+
+    let host = authority.host();
+    if !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]") {
+        return false;
+    }
+
+    let rest = &authority.as_str()[host.len()..];
+    rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok())
 }
 
 fn bearer_credentials(value: &str) -> Option<&str> {
@@ -206,6 +232,30 @@ mod tests {
 
         for header in ["Bearer", "Bearersecret", "Basic secret", "Token secret"] {
             assert_eq!(bearer_credentials(header), None, "{header:?}");
+        }
+    }
+
+    #[test]
+    fn allowed_host_handles_case_and_rejects_invalid_authorities() {
+        for valid in [
+            "localhost",
+            "LOCALHOST:7811",
+            "127.0.0.1",
+            "127.0.0.1:7811",
+            "[::1]",
+            "[::1]:7811",
+        ] {
+            assert!(allowed_host(valid), "rejected {valid}");
+        }
+
+        for invalid in [
+            "",
+            "attacker.example",
+            "localhost:evil",
+            "user@localhost:7811",
+            "127.0.0.1.evil.test:7811",
+        ] {
+            assert!(!allowed_host(invalid), "accepted {invalid}");
         }
     }
 }

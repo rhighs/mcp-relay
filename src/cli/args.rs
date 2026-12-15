@@ -40,11 +40,15 @@ pub(super) enum Command {
         listen: Option<SocketAddr>,
         #[arg(long, env = "MCP_RELAY_VAULT")]
         vault: bool,
+        #[arg(long, value_enum)]
+        disclosure: Option<DisclosureMode>,
     },
     #[command(about = "Run the daemon in the foreground, container, or OS service")]
     Serve {
         #[arg(long, hide = true)]
         background: bool,
+        #[arg(long, value_enum)]
+        disclosure: Option<DisclosureMode>,
     },
     #[command(about = "Register a server. Restart the service after configuration changes")]
     Add {
@@ -83,8 +87,16 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ServiceCommand,
     },
-    #[command(about = "Print a Codex configuration snippet without embedded credentials")]
-    ClientConfig,
+    #[command(about = "Inspect or toggle relay configuration settings")]
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    #[command(about = "Print a client configuration snippet without embedded credentials")]
+    ClientConfig {
+        #[arg(long, value_enum, default_value = "codex")]
+        client: ClientFormat,
+    },
     #[command(hide = true)]
     CredentialHeader,
     #[command(
@@ -98,6 +110,28 @@ pub(super) enum AuthMode {
     None,
     Bearer,
     Oauth,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(super) enum DisclosureMode {
+    Flat,
+    Progressive,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(super) enum ClientFormat {
+    Codex,
+    Claude,
+    Agy,
+    Opencode,
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum ConfigCommand {
+    #[command(about = "Print current config.toml without secrets")]
+    Show,
+    #[command(about = "Update a configuration key and save config.toml")]
+    Set { key: String, value: String },
 }
 
 #[derive(Debug, Subcommand)]

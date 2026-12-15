@@ -86,13 +86,13 @@ trap 'rm -rf "${tmp}"' EXIT
 curl -fsSL "${BASE_URL}/${asset}" -o "${tmp}/${asset}"
 curl -fsSL "${BASE_URL}/checksums.txt" -o "${tmp}/checksums.txt"
 
-expected="$(awk -v f="${asset}" '$2 == f || $2 == "*" f { n++; h = $1 } END { if (n == 1) print h }' "${tmp}/checksums.txt")"
+expected="$(awk -v f="${asset}" '{ sub(/\r$/, "") } $2 == f || $2 == "*" f { n++; h = tolower($1) } END { if (n == 1) print h }' "${tmp}/checksums.txt")"
 if [ -z "${expected}" ]; then
   echo "checksums.txt must contain exactly one entry for ${asset}; refusing to install." >&2
   exit 1
 fi
 
-actual="$(sha256_of "${tmp}/${asset}")"
+actual="$(sha256_of "${tmp}/${asset}" | tr 'A-F' 'a-f')"
 if [ "${actual}" != "${expected}" ]; then
   echo "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}; refusing to install." >&2
   exit 1

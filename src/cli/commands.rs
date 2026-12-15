@@ -5,10 +5,10 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use zeroize::Zeroizing;
 
-use super::args::AuthMode;
-use crate::config::{Auth, Config, Credentials, Upstream};
+use super::args::{AuthMode, ClientFormat};
+use crate::config::{Auth, Config, Credentials, Disclosure, Upstream, UpstreamDisclosure};
 use crate::relay::{ACCESS_BINDING, ACCESS_NAME, access_token, endpoint, read_access_token};
-use crate::vault::{Vault, has_encrypted_entries};
+use crate::vault::{CREDENTIALS_FILE, Vault, has_encrypted_entries};
 
 const ACCESS_TOKEN_BYTES: usize = 32;
 
@@ -17,6 +17,7 @@ pub(super) async fn init(
     key_file: Option<&Path>,
     listen: Option<SocketAddr>,
     storage: Option<Credentials>,
+    disclosure: Option<Disclosure>,
 ) -> Result<()> {
     let config_path = home.join("config.toml");
     let existing = if tokio::fs::try_exists(&config_path).await? {
@@ -30,33 +31,34 @@ pub(super) async fn init(
             .as_ref()
             .map_or(Credentials::File, |config| config.credentials)
     });
+    let effective_disclosure = disclosure.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .map_or(Disclosure::Flat, |config| config.disclosure)
+    });
 
     let vault = Vault::open(home, effective, key_file).await?;
 
     if read_access_token(&vault).await?.is_none() {
-        let mut random = Zeroizing::new([0_u8; ACCESS_TOKEN_BYTES]);
-        getrandom::fill(random.as_mut())
-            .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
-        let token = Zeroizing::new(
-            random
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
-        );
+        let token = Zeroizing::new(crate::storage::random_hex_bytes(ACCESS_TOKEN_BYTES)?);
         vault
             .write(ACCESS_NAME, ACCESS_BINDING, token.as_bytes())
             .await?;
     }
 
     match existing {
-        Some(mut config) if config.credentials != effective => {
+        Some(mut config)
+            if config.credentials != effective || config.disclosure != effective_disclosure =>
+        {
             config.credentials = effective;
+            config.disclosure = effective_disclosure;
             config.save(home).await?;
         }
         Some(_) => {}
         None => {
             let mut config = Config {
                 credentials: effective,
+                disclosure: effective_disclosure,
                 ..Config::default()
             };
             if let Some(listen) = listen {
@@ -72,15 +74,15 @@ pub(super) async fn init(
                 "Ready: {}\nCredentials are encrypted; the master key is stored separately.",
                 home.display()
             );
-            if tokio::fs::try_exists(home.join("credentials.json")).await? {
+            if tokio::fs::try_exists(home.join(CREDENTIALS_FILE)).await? {
                 println!(
-                    "Existing plaintext credentials.json was left untouched; re-add upstream credentials with mcp-relay auth set or auth login."
+                    "Existing plaintext {CREDENTIALS_FILE} was left untouched; re-add upstream credentials with mcp-relay auth set or auth login."
                 );
             }
         }
         Credentials::File => {
             println!(
-                "Ready: {}\nCredentials are stored in plaintext JSON at {}/credentials.json (no keychain or vault).",
+                "Ready: {}\nCredentials are stored in plaintext JSON at {}/{CREDENTIALS_FILE} (no keychain or vault).",
                 home.display(),
                 home.display()
             );
@@ -90,6 +92,9 @@ pub(super) async fn init(
                 );
             }
         }
+    }
+    if effective_disclosure == Disclosure::Progressive {
+        println!("Tool disclosure mode: progressive.");
     }
     Ok(())
 }
@@ -112,12 +117,19 @@ pub(super) async fn add(
                 AuthMode::Bearer => Auth::Bearer,
                 AuthMode::Oauth => Auth::Oauth,
             },
+            enabled: true,
+            disclosure: UpstreamDisclosure::Inherit,
         },
         (None, Some(command)) => {
             if !matches!(auth, AuthMode::None) {
                 bail!("stdio servers do not accept HTTP authentication");
             }
-            Upstream::Stdio { command, args }
+            Upstream::Stdio {
+                command,
+                args,
+                enabled: true,
+                disclosure: UpstreamDisclosure::Inherit,
+            }
         }
         _ => bail!("choose exactly one of --url or --command"),
     };
@@ -140,10 +152,9 @@ pub(super) async fn remove(home: &Path, key_file: Option<&Path>, name: String) -
         bail!("unknown server {name}; run mcp-relay list to see configured servers");
     }
 
-    Vault::open(home, config.credentials, key_file)
-        .await?
-        .remove(&name)
-        .await?;
+    let vault = Vault::open(home, config.credentials, key_file).await?;
+    let _guard = vault.lock(&name, crate::storage::LOCK_WAIT).await?;
+    vault.remove(&name).await?;
     config.save(home).await?;
 
     println!("Removed {name}. Restart the relay after changes.");
@@ -152,19 +163,52 @@ pub(super) async fn remove(home: &Path, key_file: Option<&Path>, name: String) -
 
 pub(super) async fn list(home: &Path) -> Result<()> {
     for (name, upstream) in Config::load(home).await?.upstreams {
+        let auth = upstream.auth_label();
+        let mut tags = Vec::new();
+        if !upstream.is_enabled() {
+            tags.push("disabled");
+        }
+        match upstream.disclosure() {
+            UpstreamDisclosure::Inherit => {}
+            UpstreamDisclosure::Flat => tags.push("flat"),
+            UpstreamDisclosure::Progressive => tags.push("progressive"),
+        }
+        let suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
         match upstream {
-            Upstream::Http { url, auth } => println!("{name:20} http   {auth:?}   {url}"),
-            Upstream::Stdio { command, .. } => println!("{name:20} stdio  {command}"),
+            Upstream::Http { url, .. } => println!("{name:20} http   {auth:6} {url}{suffix}"),
+            Upstream::Stdio { command, .. } => println!("{name:20} stdio  {command}{suffix}"),
         }
     }
 
     Ok(())
 }
 
-pub(super) async fn client_config(home: &Path, key_file: Option<&Path>) -> Result<()> {
+pub(super) async fn config_show(home: &Path) -> Result<()> {
+    let config = Config::load(home).await?;
+    print!("{}", toml::to_string_pretty(&config)?);
+    Ok(())
+}
+
+pub(super) async fn config_set(home: &Path, key: &str, value: &str) -> Result<()> {
+    let mut config = Config::load(home).await?;
+    crate::config::set_value(&mut config, key, value)?;
+    config.save(home).await?;
+    println!("Updated {key}. Restart the relay to apply changes.");
+    Ok(())
+}
+
+pub(super) async fn client_config(
+    home: &Path,
+    key_file: Option<&Path>,
+    client: ClientFormat,
+) -> Result<()> {
     let config = Config::load(home).await?;
     if config.credentials == Credentials::File && key_file.is_some() {
-        bail!("--vault-key-file cannot be used when credentials are stored in credentials.json");
+        bail!("--vault-key-file cannot be used when credentials are stored in {CREDENTIALS_FILE}");
     }
     let binary = std::env::current_exe()?;
 
@@ -174,11 +218,50 @@ pub(super) async fn client_config(home: &Path, key_file: Option<&Path>) -> Resul
     }
     command.push_str(" credential-header");
 
-    println!(
-        "[mcp_servers.relay]\nurl = {}\nhttp_headers_helper = {}",
-        toml::Value::String(endpoint(&config)),
-        toml::Value::String(command)
-    );
+    let url = endpoint(&config);
+    match client {
+        ClientFormat::Codex => {
+            println!(
+                "[mcp_servers.relay]\nurl = {}\nhttp_headers_helper = {}",
+                toml::Value::String(url),
+                toml::Value::String(command)
+            );
+        }
+        ClientFormat::Claude => {
+            println!(
+                "claude mcp add --transport http relay {} --header \"Authorization: $({} | jq -r .Authorization)\"",
+                toml::Value::String(url),
+                command
+            );
+        }
+        ClientFormat::Agy => {
+            let value = serde_json::json!({
+                "mcpServers": {
+                    "relay": {
+                        "serverUrl": url,
+                        "headers": {
+                            "Authorization": format!("Bearer <output of: {command}>")
+                        }
+                    }
+                }
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        ClientFormat::Opencode => {
+            let value = serde_json::json!({
+                "mcp": {
+                    "relay": {
+                        "type": "remote",
+                        "url": url,
+                        "headers": {
+                            "Authorization": format!("Bearer <output of: {command}>")
+                        }
+                    }
+                }
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+    }
     Ok(())
 }
 

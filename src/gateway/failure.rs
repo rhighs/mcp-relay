@@ -69,7 +69,10 @@ pub(super) fn classify(
         return Relay::Timeout.error("upstream request timed out; call was not retried");
     }
 
-    tracing::warn!("upstream request failed; run mcp-relay doctor");
+    tracing::warn!(
+        upstream = name,
+        "upstream request failed; run mcp-relay doctor"
+    );
     Relay::Unavailable.error("upstream unavailable; run mcp-relay doctor")
 }
 

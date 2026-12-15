@@ -33,6 +33,9 @@ mod no_vault;
 #[path = "acceptance/oauth.rs"]
 mod oauth;
 
+#[path = "acceptance/progressive.rs"]
+mod progressive;
+
 #[path = "acceptance/protocol.rs"]
 mod protocol;
 

@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use zeroize::Zeroizing;
 
 pub(crate) use encrypted::{has_encrypted_entries, keygen};
+pub(crate) use plaintext::CREDENTIALS_FILE;
 
 use crate::config::Credentials;
 
@@ -35,7 +36,7 @@ impl Vault {
             Credentials::File => {
                 if key_file.is_some() {
                     bail!(
-                        "--vault-key-file cannot be used when credentials are stored in credentials.json"
+                        "--vault-key-file cannot be used when credentials are stored in {CREDENTIALS_FILE}"
                     );
                 }
                 Backend::Plaintext(plaintext::PlaintextStore::new(home))
@@ -59,14 +60,25 @@ impl Vault {
         }
     }
 
-    pub(crate) async fn read(
+    pub(crate) async fn read_string(
         &self,
         name: &str,
         binding: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>> {
         match &self.backend {
             Backend::Encrypted(vault) => vault.read(name, binding).await,
-            Backend::Plaintext(store) => store.read(name).await,
+            Backend::Plaintext(store) => store.read_string(name).await,
+        }
+    }
+
+    pub(crate) async fn read_json(
+        &self,
+        name: &str,
+        binding: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match &self.backend {
+            Backend::Encrypted(vault) => vault.read(name, binding).await,
+            Backend::Plaintext(store) => store.read_json(name).await,
         }
     }
 
@@ -111,7 +123,8 @@ const _: fn() = || {
     };
     let _ = |vault: &Vault, name: &str, binding: &str, data: &[u8], value: &serde_json::Value| {
         assert_future_send(vault.lock(name, Duration::ZERO));
-        assert_future_send(vault.read(name, binding));
+        assert_future_send(vault.read_string(name, binding));
+        assert_future_send(vault.read_json(name, binding));
         assert_future_send(vault.write(name, binding, data));
         assert_future_send(vault.write_json(name, binding, value));
         assert_future_send(vault.remove(name));

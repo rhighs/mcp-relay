@@ -15,7 +15,7 @@ use super::exit::{Exit, Failure, Format, clap_message, usage};
 use super::ops::{self, Session};
 use super::render;
 use super::schema;
-use crate::config::{Config, Upstream};
+use crate::config::Config;
 use crate::vault::Vault;
 
 const DEADLINE_MARGIN_SECONDS: u64 = 5;
@@ -59,7 +59,7 @@ async fn execute(
         return Ok(Exit::Success);
     };
 
-    if !config.upstreams.contains_key(&server) {
+    let Some(upstream) = config.upstreams.get(&server) else {
         if Op::has_subcommand(&server) {
             return Err(usage(format!(
                 "unknown server {server}; name a server before the op"
@@ -68,6 +68,11 @@ async fn execute(
 
         let names = config.upstreams.keys().map(String::as_str);
         return Err(ops::unknown("server", &server, names));
+    };
+    if !upstream.is_enabled() {
+        return Err(usage(format!(
+            "server {server} is disabled; enable it with mcp-relay config set upstreams.{server}.enabled true"
+        )));
     }
 
     let op = match parse_op(&server, args.rest) {
@@ -87,13 +92,8 @@ fn servers(config: &Config, format: Format) {
     let servers: Vec<(&str, &str)> = config
         .upstreams
         .iter()
-        .map(|(name, upstream)| {
-            let kind = match upstream {
-                Upstream::Http { .. } => "http",
-                Upstream::Stdio { .. } => "stdio",
-            };
-            (name.as_str(), kind)
-        })
+        .filter(|(_, upstream)| upstream.is_enabled())
+        .map(|(name, upstream)| (name.as_str(), upstream.kind()))
         .collect();
 
     if format == Format::Json {

@@ -108,7 +108,7 @@ pub(super) async fn forward_progress(
 }
 
 fn advances(last: &mut Option<f64>, progress: f64) -> bool {
-    if last.is_some_and(|last| progress <= last) {
+    if !progress.is_finite() || last.is_some_and(|last| progress <= last) {
         return false;
     }
 
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn only_increasing_progress_is_forwarded() {
         let mut last = None;
-        let kept: Vec<f64> = [0.5, 0.7, 0.5, 0.7, 0.9]
+        let kept: Vec<f64> = [0.5, f64::NAN, 0.7, f64::INFINITY, 0.5, 0.7, 0.9]
             .into_iter()
             .filter(|progress| advances(&mut last, *progress))
             .collect();

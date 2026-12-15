@@ -129,12 +129,24 @@ pub(crate) async fn copy_binary(source: &Path, destination: &Path) -> Result<()>
         return Ok(());
     }
 
-    tokio::fs::create_dir_all(destination.parent().context("binary directory missing")?).await?;
-    let staged = destination.with_extension("new");
-    tokio::fs::copy(source, &staged).await?;
-    crate::storage::replace_exe(&staged, destination).await?;
+    let parent = destination.parent().context("binary directory missing")?;
+    tokio::fs::create_dir_all(parent).await?;
+    let name = destination
+        .file_name()
+        .context("binary name missing")?
+        .to_string_lossy();
+    let staged = parent.join(format!(".{name}.{}", crate::storage::random_hex()?));
+    let result = async {
+        tokio::fs::copy(source, &staged).await?;
+        crate::storage::replace_exe(&staged, destination).await
+    }
+    .await;
 
-    Ok(())
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&staged).await;
+    }
+
+    result
 }
 
 async fn same_file(left: &Path, right: &Path) -> bool {

@@ -59,8 +59,51 @@ pub(crate) async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+pub(crate) async fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("file needs a parent directory")?;
+    let mut directory = tokio::fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    directory.mode(0o700);
+    directory.create(parent).await?;
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("key file already exists; refusing to overwrite");
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let result = async {
+        file.write_all(bytes).await?;
+        file.sync_all().await?;
+        drop(file);
+
+        #[cfg(unix)]
+        tokio::fs::File::open(parent).await?.sync_all().await?;
+
+        anyhow::Ok(())
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    result
+}
+
 pub(crate) fn random_hex() -> Result<String> {
-    let mut random = [0_u8; RANDOM_SUFFIX_BYTES];
+    random_hex_bytes(RANDOM_SUFFIX_BYTES)
+}
+
+pub(crate) fn random_hex_bytes(count: usize) -> Result<String> {
+    let mut random = zeroize::Zeroizing::new(vec![0_u8; count]);
     getrandom::fill(&mut random)
         .map_err(|_| anyhow::anyhow!("secure random source unavailable"))?;
 

@@ -20,10 +20,11 @@ use super::failure::{self, Relay, Scope};
 use super::forward;
 use super::legacy;
 use super::parked::{Key, Parked};
+use super::progressive::{self, MetaTool};
 use super::response;
 use super::surface::Surface;
-use crate::config::Config;
-use crate::naming::{parse_resource, resource_uri, split_name};
+use crate::config::{Config, Disclosure, ProgressiveConfig};
+use crate::naming::{UPSTREAM_SCOPE, parse_resource, prefixed, resource_uri, split_name};
 use crate::upstream::{Connection, Connections};
 use crate::vault::Vault;
 
@@ -42,6 +43,8 @@ pub(crate) struct Gateway {
     permits: Arc<Semaphore>,
     parked: Parked,
     timeout: Duration,
+    disclosure: Disclosure,
+    progressive: ProgressiveConfig,
 }
 
 impl Gateway {
@@ -49,6 +52,7 @@ impl Gateway {
         let connections = config
             .upstreams
             .iter()
+            .filter(|(_, upstream)| upstream.is_enabled())
             .map(|(name, upstream)| (name.clone(), Connection::new(upstream.clone())))
             .collect();
         let timeout = Duration::from_secs(config.timeout_seconds);
@@ -59,7 +63,13 @@ impl Gateway {
             permits: Arc::new(Semaphore::new(config.concurrency)),
             parked: Parked::new(config.concurrency, timeout),
             timeout,
+            disclosure: config.disclosure,
+            progressive: config.progressive.clone(),
         }
+    }
+
+    fn progressive_active(&self) -> bool {
+        progressive::is_active(self.disclosure, &self.connections)
     }
 
     pub(crate) async fn close(&self) {
@@ -196,6 +206,12 @@ impl Gateway {
 
 impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
+        let instructions = if self.progressive_active() {
+            progressive::instructions(&self.progressive)
+        } else {
+            INSTRUCTIONS.to_owned()
+        };
+
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -206,7 +222,7 @@ impl ServerHandler for Gateway {
         )
         .with_protocol_version(ProtocolVersion::V_2026_07_28)
         .with_server_info(Implementation::new("mcp-relay", env!("CARGO_PKG_VERSION")))
-        .with_instructions(INSTRUCTIONS)
+        .with_instructions(instructions)
     }
 
     async fn list_tools(
@@ -214,8 +230,23 @@ impl ServerHandler for Gateway {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let tools = if self.progressive_active() && !context.meta.contains_key(UPSTREAM_SCOPE) {
+            reject_cursor(request)?;
+            let fut = progressive::list_tools(
+                self.disclosure,
+                &self.progressive,
+                &self.connections,
+                &self.vault,
+                self.timeout,
+                Surface::of(&context),
+            );
+            self.admit(&context, fut).await?
+        } else {
+            self.catalogue(request, &context).await?
+        };
+
         Ok(ListToolsResult {
-            tools: self.catalogue(request, &context).await?,
+            tools,
             ..Default::default()
         })
     }
@@ -225,14 +256,47 @@ impl ServerHandler for Gateway {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let key = Key::Tool(request.name.to_string());
-        let route = self.route(&request.name)?;
-        request.name = route.item.into();
+        let active = self.progressive_active();
+        let (name, connection, key) = if active
+            && let Some(meta) = progressive::resolve_meta_tool(&self.progressive, &request.name)
+        {
+            if meta != MetaTool::Execute {
+                let fut = progressive::dispatch_discovery(
+                    meta,
+                    &request,
+                    &self.progressive,
+                    &self.connections,
+                    &self.vault,
+                    self.timeout,
+                    Surface::of(&context),
+                );
+                return self.admit(&context, fut).await;
+            }
+            let (server, forwarded) = progressive::prepare_execute(request)?;
+            let (name, connection) = self.upstream(&server)?;
+            let key = Key::Tool(prefixed(name, &forwarded.name));
+            request = forwarded;
+            (name, connection, key)
+        } else {
+            let key = Key::Tool(request.name.to_string());
+            let route = self.route(&request.name)?;
+            if active {
+                progressive::check_direct_call(
+                    self.disclosure,
+                    &self.progressive,
+                    route.connection,
+                    &context.meta,
+                    &request.name,
+                )?;
+            }
+            request.name = route.item.into();
+            (route.name, route.connection, key)
+        };
 
         self.forward_interactive(
             &context,
-            route.name,
-            route.connection,
+            name,
+            connection,
             key,
             CallToolRequest::new(request).into(),
             response::tool,
@@ -339,7 +403,9 @@ impl ServerHandler for Gateway {
                 .peer_info()
                 .is_none_or(|info| info.capabilities.completions.is_none())
             {
-                return Ok(CompleteResult::default());
+                let mut result = CompleteResult::default();
+                result.result_type = Some(ResultType::COMPLETE);
+                return Ok(result);
             }
 
             let request = CompleteRequest::new(request).into();

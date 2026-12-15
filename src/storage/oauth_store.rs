@@ -16,11 +16,11 @@ pub(crate) struct OAuthStore {
 }
 
 impl OAuthStore {
-    pub(crate) fn new(vault: Vault, name: &str, url: &str) -> Self {
+    pub(crate) fn new(vault: Vault, name: &str, binding: String) -> Self {
         Self {
             vault,
             name: name.to_owned(),
-            binding: format!("{name}|{url}"),
+            binding,
         }
     }
 }
@@ -30,7 +30,7 @@ impl CredentialStore for OAuthStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
         let Some(bytes) = self
             .vault
-            .read(&self.name, &self.binding)
+            .read_json(&self.name, &self.binding)
             .await
             .map_err(auth_error)?
         else {

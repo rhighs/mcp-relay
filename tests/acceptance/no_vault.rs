@@ -264,3 +264,49 @@ async fn init_vault_flag_switches_existing_file_config_to_encrypted_vault() {
         .unwrap();
     assert!(String::from_utf8_lossy(&listed.stdout).contains("one"));
 }
+
+#[tokio::test]
+async fn bearer_auth_refuses_stored_oauth_json_object_in_credentials_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let bin = env!("CARGO_BIN_EXE_mcp-relay");
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .env_remove("MCP_RELAY_VAULT_KEY_FILE")
+            .env_remove("MCP_RELAY_VAULT")
+            .arg("--home")
+            .arg(home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_cli(&["init"]).status.success());
+    assert!(
+        run_cli(&[
+            "add",
+            "leaked",
+            "--url",
+            "https://example.com/mcp",
+            "--auth",
+            "bearer",
+        ])
+        .status
+        .success()
+    );
+
+    let creds_path = home.join("credentials.json");
+    let mut creds: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
+    creds["leaked"] = serde_json::json!({
+        "client_id": "cid",
+        "token_response": {"access_token": "tok", "refresh_token": "secret-refresh"}
+    });
+    std::fs::write(&creds_path, serde_json::to_vec_pretty(&creds).unwrap()).unwrap();
+
+    let status = run_cli(&["auth", "status"]);
+    assert!(status.status.success());
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("invalid credential"), "{stdout}");
+    assert!(!stdout.contains("secret-refresh"));
+}

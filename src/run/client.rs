@@ -133,7 +133,10 @@ pub(super) async fn call(
     tool: &str,
     arguments: JsonObject,
 ) -> Result<CallToolResponse, Failure> {
-    let params = CallToolRequestParams::new(prefixed(server, tool)).with_arguments(arguments);
+    let mut meta = RequestMetaObject::new();
+    meta.insert(UPSTREAM_SCOPE.to_owned(), serde_json::json!(server));
+    let mut params = CallToolRequestParams::new(prefixed(server, tool)).with_arguments(arguments);
+    params.meta = Some(meta);
     client.call_tool_once(params).await.map_err(classify)
 }
 

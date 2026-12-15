@@ -50,6 +50,14 @@ impl Connection {
         }))
     }
 
+    pub(crate) fn config(&self) -> &Upstream {
+        &self.0.config
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.healthy_peer().ok().flatten().is_some()
+    }
+
     pub(crate) fn progress(&self) -> &Progress {
         &self.0.progress
     }

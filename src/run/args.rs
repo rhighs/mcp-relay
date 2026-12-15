@@ -131,8 +131,9 @@ fn json_requested(args: &[String]) -> Option<Format> {
         let mut format = Format::Text;
         while let Some(token) = tokens.next() {
             match token.as_str() {
+                "--" => break,
                 "--json" => format = Format::Json,
-                "--timeout" => {
+                "--timeout" | "--home" | "--vault-key-file" => {
                     tokens.next();
                 }
                 flag if flag.starts_with('-') => {}
@@ -246,7 +247,7 @@ mod tests {
 
     #[test]
     fn json_is_detected_only_for_run_before_the_server() {
-        let cases: [(&[&str], Option<Format>); 6] = [
+        let cases: [(&[&str], Option<Format>); 8] = [
             (
                 &["bin", "run", "--json", "--timeout", "0"],
                 Some(Format::Json),
@@ -255,6 +256,11 @@ mod tests {
                 &["bin", "--home", "/h", "run", "--timeout", "0", "--json"],
                 Some(Format::Json),
             ),
+            (
+                &["bin", "run", "--home", "/h", "--json", "--timeout", "0"],
+                Some(Format::Json),
+            ),
+            (&["bin", "run", "--", "--json"], Some(Format::Text)),
             (
                 &["bin", "--home=/h", "run", "fx", "--json"],
                 Some(Format::Text),

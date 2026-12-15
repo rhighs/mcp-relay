@@ -97,7 +97,7 @@ pub(super) fn command(target: &Target) -> Command {
         }
 
         let kebab = name.replace('_', "-");
-        let unique = kebab != *name && !names.contains(kebab.as_str());
+        let unique = kebab != *name && flaggable(&kebab) && !names.contains(kebab.as_str());
         let alias = (unique && longs.insert(kebab.clone())).then_some(kebab);
 
         args.push(arg(

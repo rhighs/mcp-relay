@@ -7,7 +7,7 @@ use rmcp::model::{
     Implementation, ProtocolVersion, UrlElicitationCapability,
 };
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService};
-use rmcp::transport::auth::{AuthClient, AuthorizationManager};
+use rmcp::transport::auth::{AuthClient, AuthorizationManager, CredentialStore};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{IntoTransport, StreamableHttpClientTransport};
 use rmcp::{ClientLifecycleMode, ClientServiceExt};
@@ -21,6 +21,32 @@ use crate::vault::Vault;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn probe_oauth_challenge(http: &reqwest::Client, url: &str) -> Option<String> {
+    let response = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        http.post(url)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body("{}")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+
+    response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
 
 pub(crate) trait Handler: rmcp::ClientHandler + Clone {
     fn for_legacy(self) -> Self;
@@ -69,9 +95,9 @@ pub(crate) async fn connect<S: Handler>(
     handler: S,
 ) -> Result<RunningService<RoleClient, S>> {
     match config {
-        Upstream::Stdio { command, args } => {
+        Upstream::Stdio { command, args, .. } => {
             let mut variables = BTreeMap::new();
-            if let Some(bytes) = vault.read(name, &config.binding(name)?).await? {
+            if let Some(bytes) = vault.read_json(name, &config.binding(name)?).await? {
                 let stored: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
                 for (key, value) in stored {
                     crate::credentials::valid_env_name(&key)?;
@@ -81,7 +107,7 @@ pub(crate) async fn connect<S: Handler>(
 
             serve(handler, || spawn_stdio(command, args, &variables)).await
         }
-        Upstream::Http { url, auth } => {
+        Upstream::Http { url, auth, .. } => {
             let http = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?;
@@ -89,7 +115,7 @@ pub(crate) async fn connect<S: Handler>(
 
             if *auth == Auth::Bearer {
                 let bytes = vault
-                    .read(name, &format!("{name}|{url}"))
+                    .read_string(name, &config.binding(name)?)
                     .await?
                     .with_context(|| {
                         format!(
@@ -97,15 +123,29 @@ pub(crate) async fn connect<S: Handler>(
                         )
                     })?;
                 let token = std::str::from_utf8(&bytes)?.trim();
-                if token.is_empty() || token.chars().any(char::is_control) {
+                if token.is_empty()
+                    || token
+                        .chars()
+                        .any(|ch| ch.is_control() || ch.is_whitespace())
+                {
                     bail!("invalid bearer credential");
                 }
                 transport.auth_header = Some(token.to_owned());
             }
 
             if *auth == Auth::Oauth {
+                let store = OAuthStore::new(vault.clone(), name, config.binding(name)?);
+                if store.load().await?.is_none() {
+                    bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
+                }
+
                 let mut authorization = AuthorizationManager::new(url).await?;
-                authorization.set_credential_store(OAuthStore::new(vault.clone(), name, url));
+                authorization.set_credential_store(store);
+                let challenge = probe_oauth_challenge(&http, url).await;
+                let resolution = authorization
+                    .resolve_metadata_from_challenge(challenge.as_deref())
+                    .await?;
+                authorization.set_metadata(resolution.metadata);
                 if !authorization.initialize_from_store().await? {
                     bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
                 }
@@ -144,8 +184,7 @@ fn fallback_to_legacy(error: &ClientInitializeError) -> bool {
             error.code != ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY
                 && error.code != ErrorCode::HEADER_MISMATCH
         }
-        ClientInitializeError::ConnectionClosed(_)
-        | ClientInitializeError::LegacyFallbackFailed { .. } => true,
+        ClientInitializeError::ConnectionClosed(_) => true,
         _ => false,
     }
 }
