@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use http::{
-    is_https_or_loopback, merge_headers, validate_header_name, validate_header_value,
-    validate_headers,
+    merge_headers, validate_header_name, validate_header_value, validate_headers,
+    validate_oauth_endpoint,
 };
 pub(crate) use progressive::{
     DESCRIBE_TOOL, Disclosure, LIST_SERVERS_TOOL, MAX_SEARCH_LIMIT, ProgressiveConfig,

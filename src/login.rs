@@ -13,13 +13,13 @@ use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::transport::auth::{
-    AuthorizationManager, AuthorizationRequest, CredentialStore, InMemoryCredentialStore,
-    OAuthState,
+    AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore,
+    InMemoryCredentialStore, OAuthState,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Auth, Config, Upstream, is_https_or_loopback};
+use crate::config::{Auth, Config, Upstream, validate_oauth_endpoint};
 use crate::credentials::SecretSource;
 use crate::storage::OAuthStore;
 use crate::vault::Vault;
@@ -164,7 +164,27 @@ async fn start_authorization(
     let staging = InMemoryCredentialStore::new();
     manager.set_credential_store(staging.clone());
 
-    let mut oauth = OAuthState::Unauthorized(manager);
+    let resolution = manager
+        .resolve_metadata_from_challenge(challenge.as_deref())
+        .await
+        .context("discover OAuth metadata")?;
+    validate_oauth_endpoint(
+        url,
+        &resolution.metadata.authorization_endpoint,
+        "OAuth authorization endpoint",
+    )?;
+    validate_oauth_endpoint(
+        url,
+        &resolution.metadata.token_endpoint,
+        "OAuth token endpoint",
+    )?;
+    if client_id.is_none()
+        && let Some(registration_endpoint) = resolution.metadata.registration_endpoint.as_deref()
+    {
+        validate_oauth_endpoint(url, registration_endpoint, "OAuth registration endpoint")?;
+    }
+    manager.set_metadata(resolution.metadata);
+
     let mut request = AuthorizationRequest::new(redirect)
         .with_client_name("mcp-relay")
         .with_initial_scope_selection();
@@ -181,14 +201,14 @@ async fn start_authorization(
         request = request.with_scopes(scopes);
     }
 
-    oauth
-        .start_authorization(request)
+    let session = AuthorizationSession::new(manager, request)
         .await
+        .map_err(|(_, error)| error)
         .context("discover/register OAuth client")?;
+    let oauth = OAuthState::Session(session);
 
     let authorization_url = oauth.get_authorization_url().await?;
-    let parsed_url = url::Url::parse(&authorization_url)?;
-    validate_authorization_url(&parsed_url)?;
+    let parsed_url = validate_oauth_endpoint(url, &authorization_url, "authorization URL")?;
 
     let csrf = query_value(parsed_url.query().unwrap_or_default(), "state")
         .context("authorization URL has no state")?;
@@ -295,14 +315,6 @@ async fn callback(
 
     let _ = sender.try_send(Ok(()));
     (StatusCode::OK, "Connected. You can close this tab.")
-}
-
-fn validate_authorization_url(url: &url::Url) -> Result<()> {
-    if !is_https_or_loopback(url) {
-        bail!("authorization URL requires HTTPS, except loopback HTTP");
-    }
-
-    Ok(())
 }
 
 fn browser_command(

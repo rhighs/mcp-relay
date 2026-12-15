@@ -56,12 +56,46 @@ const FORBIDDEN_HEADERS: &[&str] = &[
 
 const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["mcp-param-"];
 
-pub(crate) fn is_https_or_loopback(url: &url::Url) -> bool {
-    let local = url
-        .host_str()
-        .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "[::1]");
+fn is_loopback_host(url: &url::Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "[::1]")
+}
 
-    url.scheme() == "https" || (url.scheme() == "http" && local)
+fn is_loopback_http(url: &url::Url) -> bool {
+    url.scheme() == "http" && is_loopback_host(url)
+}
+
+fn is_https_or_loopback(url: &url::Url) -> bool {
+    url.scheme() == "https" || is_loopback_http(url)
+}
+
+pub(crate) fn validate_oauth_endpoint(
+    upstream_url: &str,
+    endpoint: &str,
+    label: &str,
+) -> Result<url::Url> {
+    if endpoint.chars().any(char::is_control) {
+        bail!("{label} cannot contain control characters");
+    }
+
+    let upstream = url::Url::parse(upstream_url).context("invalid upstream URL")?;
+    let parsed = url::Url::parse(endpoint).with_context(|| format!("invalid {label}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("{label} cannot contain credentials");
+    }
+    if parsed.fragment().is_some() {
+        bail!("{label} cannot contain a fragment");
+    }
+
+    let allow_loopback = is_loopback_http(&upstream);
+    if parsed.scheme() != "https" && !(allow_loopback && is_loopback_http(&parsed)) {
+        if allow_loopback {
+            bail!("{label} requires HTTPS, except loopback HTTP");
+        }
+        bail!("{label} requires HTTPS");
+    }
+
+    Ok(parsed)
 }
 
 pub(crate) fn validate_url(raw: &str) -> Result<()> {
@@ -317,5 +351,77 @@ mod tests {
         let api_key = &merged[&HeaderName::from_static("x-api-key")];
         assert_eq!(api_key, "top-secret");
         assert!(api_key.is_sensitive());
+    }
+
+    #[test]
+    fn oauth_endpoint_validation_enforces_https_and_upstream_loopback_scope() {
+        let https_upstream = "https://mcp.example.com/mcp";
+        for valid in [
+            "https://auth.example/token",
+            "https://auth.example/authorize?state=1&scope=read",
+        ] {
+            assert!(
+                validate_oauth_endpoint(https_upstream, valid, "endpoint").is_ok(),
+                "rejected {valid}"
+            );
+        }
+
+        for invalid in [
+            "http://auth.example/token",
+            "http://attacker.example/token",
+            "http://localhost:8080/token",
+            "http://127.0.0.1:8080/token",
+            "http://[::1]:8080/token",
+            "https://user:pass@auth.example/token",
+            "https://user@auth.example/token",
+            "https://:pass@auth.example/token",
+            "https://auth.example/token#frag",
+            "https://auth.example/token\r\nX-Evil: 1",
+            "https://auth.example/token\n",
+            "file://attacker.example/share/x",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_oauth_endpoint(https_upstream, invalid, "endpoint").is_err(),
+                "accepted {invalid} for HTTPS upstream"
+            );
+        }
+
+        assert!(
+            validate_oauth_endpoint(
+                "https://localhost:8443/mcp",
+                "http://localhost:8080/token",
+                "endpoint",
+            )
+            .is_err()
+        );
+
+        let loopback_upstream = "http://127.0.0.1:9000/mcp";
+        for valid in [
+            "https://auth.example/token",
+            "http://localhost:8080/token",
+            "http://127.0.0.1:8080/token",
+            "http://[::1]:8080/token",
+        ] {
+            assert!(
+                validate_oauth_endpoint(loopback_upstream, valid, "endpoint").is_ok(),
+                "rejected {valid} for loopback upstream"
+            );
+        }
+
+        for invalid in [
+            "http://auth.example/token",
+            "http://127.0.0.2:8080/token",
+            "http://localhost.attacker.example/token",
+            "http://user@127.0.0.1:8080/token",
+            "http://127.0.0.1:8080/token#frag",
+            "http://127.0.0.1:8080/token\n",
+            "file://attacker.example/share/x",
+        ] {
+            assert!(
+                validate_oauth_endpoint(loopback_upstream, invalid, "endpoint").is_err(),
+                "accepted {invalid} for loopback upstream"
+            );
+        }
     }
 }

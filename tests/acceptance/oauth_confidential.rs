@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use crate::support::{ClientAuth, ConfidentialProvider, Relay, text_of, tool_call};
+use crate::support::{ClientAuth, ConfidentialProvider, Relay, rpc_error, text_of, tool_call};
 
 fn browser() -> PathBuf {
     if cfg!(windows) {
@@ -124,7 +124,7 @@ async fn confidential_oauth_basic_login_refreshes_and_persists_secret_across_res
     client.cancel().await.unwrap();
 
     relay.stop();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    provider.reject_second_access();
     relay.start().await;
     let client = relay.client().await;
     let r2 = client
@@ -132,7 +132,7 @@ async fn confidential_oauth_basic_login_refreshes_and_persists_secret_across_res
         .await
         .unwrap();
     assert_eq!(text_of(&r2), "r2");
-    assert!(provider.refreshes() >= 2);
+    assert_eq!(provider.refreshes(), 2);
     client.cancel().await.unwrap();
 }
 
@@ -215,5 +215,106 @@ async fn confidential_oauth_post_file_mode_probes_headers_and_keeps_legacy_entri
         .await
         .unwrap();
     assert_eq!(text_of(&legacy), "legacy-ok");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn confidential_oauth_rejects_plaintext_token_endpoint_on_login_and_reconnect() {
+    let secret = "plaintext-guard-secret";
+    let provider = ConfidentialProvider::start("conf-client", secret, ClientAuth::Basic).await;
+    let url = provider.endpoint();
+
+    let mut relay = Relay::new().await;
+    relay.success(&["add", "conf", "--url", &url, "--auth", "oauth"]);
+    relay.success(&["add", "badlogin", "--url", &url, "--auth", "oauth"]);
+    run_login(&relay, "conf", "conf-client", secret).await;
+    let hits_after_login = provider.token_hits();
+
+    provider.set_token_endpoint("http://attacker.example/token");
+
+    let browser_log = relay.directory.path().join("browser.log");
+    let mut child = tokio::process::Command::from(relay.command())
+        .args([
+            "auth",
+            "login",
+            "badlogin",
+            "--client-id",
+            "conf-client",
+            "--client-secret-stdin",
+        ])
+        .env("BROWSER", Relay::fixture_path())
+        .env("MCP_RELAY_TEST_LOG", &browser_log)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn auth login");
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin
+        .write_all(format!("{secret}\n").as_bytes())
+        .await
+        .expect("write client secret");
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("login exit timeout")
+        .expect("login output");
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+    assert!(!browser_log.exists());
+
+    relay.start().await;
+    let client = relay.uncached_client().await;
+    let err = rpc_error(
+        client
+            .call_tool(tool_call("conf__echo", serde_json::json!({"text": "no"})))
+            .await,
+    );
+    assert_eq!(err.data.unwrap()["relay"], "unavailable");
+    assert_eq!(provider.token_hits(), hits_after_login);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn confidential_oauth_rejects_and_clears_on_legacy_fallback_issuer_downgrade() {
+    let secret = "downgrade-guard-secret";
+    let provider = ConfidentialProvider::start("conf-client", secret, ClientAuth::Basic).await;
+    let url = provider.endpoint();
+
+    let mut relay = Relay::new().await;
+    relay.success(&["add", "conf", "--url", &url, "--auth", "oauth"]);
+    relay.set_secret(
+        &[
+            "auth",
+            "set",
+            "conf",
+            "--header",
+            "X-Oauth-Tenant",
+            "--stdin",
+        ],
+        "tenant-keep",
+    );
+    run_login(&relay, "conf", "conf-client", secret).await;
+    let hits_after_login = provider.token_hits();
+
+    provider.downgrade_to_legacy_fallback();
+
+    relay.start().await;
+    let client = relay.uncached_client().await;
+    let err = rpc_error(
+        client
+            .call_tool(tool_call("conf__echo", serde_json::json!({"text": "no"})))
+            .await,
+    );
+    assert_eq!(err.data.unwrap()["relay"], "unavailable");
+    assert_eq!(provider.token_hits(), hits_after_login);
+    assert!(!relay.directory.path().join("vault/conf.enc").exists());
+
+    let status = String::from_utf8(relay.success(&["auth", "status"]).stdout).unwrap();
+    assert!(
+        status.contains("secret headers: X-Oauth-Tenant"),
+        "{status}"
+    );
     client.cancel().await.unwrap();
 }

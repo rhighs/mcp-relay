@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -8,14 +11,17 @@ use rmcp::model::{
     Implementation, ProtocolVersion, UrlElicitationCapability,
 };
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService};
-use rmcp::transport::auth::{AuthClient, AuthorizationManager, OAuthClientConfig};
+use rmcp::transport::auth::{
+    AuthClient, AuthorizationManager, AuthorizationMetadataSource, CredentialStore,
+    OAuthClientConfig,
+};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{IntoTransport, StreamableHttpClientTransport};
 use rmcp::{ClientLifecycleMode, ClientServiceExt};
 
 use super::inbox::UpstreamClient;
 use super::stdio::spawn_stdio;
-use crate::config::{Auth, Upstream};
+use crate::config::{Auth, Upstream, validate_oauth_endpoint};
 use crate::storage::{LoadedOAuth, OAuthStore};
 use crate::vault::Vault;
 
@@ -161,16 +167,45 @@ pub(crate) async fn connect<S: Handler>(
                     bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
                 };
                 let client_id = credentials.client_id;
-                if let Some(secret) = client_secret.clone() {
-                    store = store.with_client_secret(secret);
-                }
+                let stored_issuer = credentials.issuer;
+                let client_kind = if client_secret.is_some() {
+                    OAuthClientKind::Confidential
+                } else {
+                    OAuthClientKind::Public
+                };
 
                 let mut authorization = AuthorizationManager::new(url).await?;
-                authorization.set_credential_store(store);
                 let challenge = probe_oauth_challenge(&http, url, &custom_headers).await;
                 let resolution = authorization
                     .resolve_metadata_from_challenge(challenge.as_deref())
                     .await?;
+                validate_oauth_endpoint(
+                    url,
+                    &resolution.metadata.authorization_endpoint,
+                    "OAuth authorization endpoint",
+                )?;
+                validate_oauth_endpoint(
+                    url,
+                    &resolution.metadata.token_endpoint,
+                    "OAuth token endpoint",
+                )?;
+                if check_oauth_issuer(
+                    stored_issuer.as_deref(),
+                    resolution.metadata.issuer.as_deref(),
+                    resolution.source,
+                    client_kind,
+                ) == IssuerVerdict::RejectAndClear
+                {
+                    store.clear().await?;
+                    bail!(
+                        "OAuth authorization server issuer changed for {name}; run mcp-relay auth login {name}"
+                    );
+                }
+
+                if let Some(secret) = client_secret.clone() {
+                    store = store.with_client_secret(secret);
+                }
+                authorization.set_credential_store(store);
                 authorization.set_metadata(resolution.metadata);
                 if !authorization.initialize_from_store().await? {
                     bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
@@ -199,6 +234,55 @@ pub(crate) async fn connect<S: Handler>(
             })
             .await
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OAuthClientKind {
+    Public,
+    Confidential,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssuerVerdict {
+    Allow,
+    RejectAndClear,
+}
+
+fn normalize_issuer(issuer: &str) -> &str {
+    issuer
+        .strip_suffix('/')
+        .filter(|without_slash| {
+            url::Url::parse(without_slash)
+                .map(|url| url.path().is_empty() || url.path() == "/")
+                .unwrap_or(false)
+        })
+        .unwrap_or(issuer)
+}
+
+fn check_oauth_issuer(
+    stored_issuer: Option<&str>,
+    resolved_issuer: Option<&str>,
+    source: AuthorizationMetadataSource,
+    client_kind: OAuthClientKind,
+) -> IssuerVerdict {
+    let stored = stored_issuer
+        .filter(|value| !value.trim().is_empty())
+        .map(normalize_issuer);
+    let resolved = match source {
+        AuthorizationMetadataSource::LegacyEndpointFallback => None,
+        _ => resolved_issuer
+            .filter(|value| !value.trim().is_empty())
+            .map(normalize_issuer),
+    };
+
+    match (client_kind, stored, resolved) {
+        (_, Some(_), None) => IssuerVerdict::RejectAndClear,
+        (OAuthClientKind::Confidential, None, Some(_)) => IssuerVerdict::RejectAndClear,
+        (OAuthClientKind::Confidential, Some(stored), Some(resolved)) if stored != resolved => {
+            IssuerVerdict::RejectAndClear
+        }
+        _ => IssuerVerdict::Allow,
     }
 }
 
@@ -243,92 +327,5 @@ where
             .for_legacy()
             .serve_with_lifecycle(transport()?, ClientLifecycleMode::Initialize)
             .await?),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::inbox::Inbox;
-    use super::super::progress::Progress;
-    use super::*;
-
-    #[test]
-    fn modern_client_config_declares_no_capabilities_while_legacy_attaches_elicitation() {
-        let modern = client_config();
-        assert_eq!(modern.capabilities, ClientCapabilities::default());
-
-        let legacy = UpstreamClient {
-            info: modern,
-            progress: Progress::default(),
-            inbox: Inbox::default(),
-        }
-        .for_legacy();
-
-        let elicitation = legacy.info.capabilities.elicitation.unwrap();
-        assert!(elicitation.form.is_some());
-        assert!(elicitation.url.is_some());
-        assert_eq!(legacy.info.protocol_version, ProtocolVersion::V_2025_11_25);
-    }
-
-    #[test]
-    fn fallback_handles_legacy_errors_and_rejects_modern_ones() {
-        assert!(fallback_to_legacy(
-            &ClientInitializeError::ConnectionClosed("discover response".into())
-        ));
-        assert!(fallback_to_legacy(&ClientInitializeError::JsonRpcError(
-            rmcp::ErrorData::method_not_found::<rmcp::model::PingRequestMethod>()
-        )));
-
-        assert!(!fallback_to_legacy(&ClientInitializeError::JsonRpcError(
-            rmcp::ErrorData::new(ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY, "cap", None)
-        )));
-        assert!(!fallback_to_legacy(&ClientInitializeError::JsonRpcError(
-            rmcp::ErrorData::new(ErrorCode::HEADER_MISMATCH, "header", None)
-        )));
-    }
-
-    #[tokio::test]
-    async fn load_http_headers_merges_overrides_marks_sensitive_and_revalidates() {
-        let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path(), crate::config::Credentials::File, None)
-            .await
-            .unwrap();
-        let binding = "api|binding";
-        let config_headers = BTreeMap::from([
-            ("X-Tenant".to_owned(), "acme".to_owned()),
-            ("X-Shared".to_owned(), "from-config".to_owned()),
-        ]);
-        let secret_headers = BTreeMap::from([
-            ("x-shared".to_owned(), "from-secret".to_owned()),
-            ("X-Api-Key".to_owned(), "secret-val".to_owned()),
-        ]);
-        vault
-            .write_headers("api", binding, &secret_headers)
-            .await
-            .unwrap();
-
-        let merged = load_http_headers(&config_headers, &vault, "api", binding)
-            .await
-            .unwrap();
-        assert_eq!(merged[&HeaderName::from_static("x-tenant")], "acme");
-        assert!(!merged[&HeaderName::from_static("x-tenant")].is_sensitive());
-        assert_eq!(merged[&HeaderName::from_static("x-shared")], "from-secret");
-        assert!(merged[&HeaderName::from_static("x-shared")].is_sensitive());
-        assert_eq!(merged[&HeaderName::from_static("x-api-key")], "secret-val");
-        assert!(merged[&HeaderName::from_static("x-api-key")].is_sensitive());
-
-        vault
-            .write_headers(
-                "api",
-                binding,
-                &BTreeMap::from([("Authorization".to_owned(), "Bearer tampered".to_owned())]),
-            )
-            .await
-            .unwrap();
-        assert!(
-            load_http_headers(&config_headers, &vault, "api", binding)
-                .await
-                .is_err()
-        );
     }
 }

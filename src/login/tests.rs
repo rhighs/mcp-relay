@@ -50,15 +50,41 @@ async fn stray_callback_with_another_state_leaves_the_login_waiting() {
 }
 
 #[test]
-fn authorization_url_allows_only_https_or_loopback_http() {
+fn authorization_url_allows_only_https_or_matching_loopback_http() {
+    let loopback_upstream = "http://127.0.0.1:9000/mcp";
+    let https_upstream = "https://mcp.example/mcp";
+
     for valid in [
         "https://auth.example/authorize?state=1&scope=a,b",
         "http://localhost:8080/authorize?state=1",
         "http://127.0.0.1:8080/authorize?state=1",
         "http://[::1]:8080/authorize?state=1",
     ] {
-        let parsed = url::Url::parse(valid).unwrap();
-        assert!(validate_authorization_url(&parsed).is_ok(), "{valid}");
+        assert!(
+            validate_oauth_endpoint(loopback_upstream, valid, "authorization URL").is_ok(),
+            "{valid}"
+        );
+    }
+
+    assert!(
+        validate_oauth_endpoint(
+            https_upstream,
+            "https://auth.example/authorize?state=1&scope=a,b",
+            "authorization URL",
+        )
+        .is_ok()
+    );
+
+    for invalid_for_https in [
+        "http://localhost:8080/authorize?state=1",
+        "http://127.0.0.1:8080/authorize?state=1",
+        "http://[::1]:8080/authorize?state=1",
+        "http://auth.example/token",
+    ] {
+        assert!(
+            validate_oauth_endpoint(https_upstream, invalid_for_https, "OAuth endpoint").is_err(),
+            "{invalid_for_https}"
+        );
     }
 
     for invalid in [
@@ -67,9 +93,13 @@ fn authorization_url_allows_only_https_or_loopback_http() {
         "ms-appinstaller:?source=https://attacker.example/evil.appinstaller&state=1",
         "search-ms:query=x&state=1",
         "javascript:alert(1)?state=1",
+        "https://user:pass@auth.example/authorize?state=1",
+        "https://auth.example/authorize?state=1#frag",
     ] {
-        let parsed = url::Url::parse(invalid).unwrap();
-        assert!(validate_authorization_url(&parsed).is_err(), "{invalid}");
+        assert!(
+            validate_oauth_endpoint(loopback_upstream, invalid, "authorization URL").is_err(),
+            "{invalid}"
+        );
     }
 }
 

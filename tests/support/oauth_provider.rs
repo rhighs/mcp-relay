@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, PoisonError,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::Json;
@@ -22,12 +22,22 @@ pub(crate) enum ClientAuth {
 }
 
 #[derive(Clone)]
+enum MetadataMode {
+    Normal,
+    LegacyFallback,
+    TokenEndpoint(String),
+}
+
+#[derive(Clone)]
 struct Provider {
     base: String,
     client_id: String,
     client_secret: String,
     auth_mode: ClientAuth,
     refreshes: Arc<AtomicUsize>,
+    token_hits: Arc<AtomicUsize>,
+    reject_second_access: Arc<AtomicBool>,
+    metadata_mode: Arc<Mutex<MetadataMode>>,
     probe_headers: Arc<Mutex<Vec<String>>>,
 }
 
@@ -51,6 +61,9 @@ impl ConfidentialProvider {
             client_secret: client_secret.to_owned(),
             auth_mode,
             refreshes: Arc::new(AtomicUsize::new(0)),
+            token_hits: Arc::new(AtomicUsize::new(0)),
+            reject_second_access: Arc::new(AtomicBool::new(false)),
+            metadata_mode: Arc::new(Mutex::new(MetadataMode::Normal)),
             probe_headers: Arc::new(Mutex::new(Vec::new())),
         };
         let service = StreamableHttpService::new(
@@ -94,6 +107,33 @@ impl ConfidentialProvider {
         self.state.refreshes.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn token_hits(&self) -> usize {
+        self.state.token_hits.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reject_second_access(&self) {
+        self.state
+            .reject_second_access
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn downgrade_to_legacy_fallback(&self) {
+        *self
+            .state
+            .metadata_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = MetadataMode::LegacyFallback;
+    }
+
+    pub(crate) fn set_token_endpoint(&self, endpoint: &str) {
+        *self
+            .state
+            .metadata_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            MetadataMode::TokenEndpoint(endpoint.to_owned());
+    }
+
     pub(crate) fn probe_headers(&self) -> Vec<String> {
         self.state
             .probe_headers
@@ -109,7 +149,17 @@ impl Drop for ConfidentialProvider {
     }
 }
 
-async fn auth_metadata(State(p): State<Provider>) -> Json<serde_json::Value> {
+async fn auth_metadata(State(p): State<Provider>) -> Response {
+    let mode = p
+        .metadata_mode
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let token_endpoint = match mode {
+        MetadataMode::LegacyFallback => return StatusCode::NOT_FOUND.into_response(),
+        MetadataMode::Normal => format!("{}/token", p.base),
+        MetadataMode::TokenEndpoint(endpoint) => endpoint,
+    };
     let method = match p.auth_mode {
         ClientAuth::Basic => "client_secret_basic",
         ClientAuth::Post => "client_secret_post",
@@ -117,7 +167,7 @@ async fn auth_metadata(State(p): State<Provider>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "issuer": p.base,
         "authorization_endpoint": format!("{}/authorize", p.base),
-        "token_endpoint": format!("{}/token", p.base),
+        "token_endpoint": token_endpoint,
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
@@ -125,14 +175,24 @@ async fn auth_metadata(State(p): State<Provider>) -> Json<serde_json::Value> {
         "authorization_response_iss_parameter_supported": true,
         "scopes_supported": ["read"]
     }))
+    .into_response()
 }
 
-async fn resource_metadata(State(p): State<Provider>) -> Json<serde_json::Value> {
+async fn resource_metadata(State(p): State<Provider>) -> Response {
+    let mode = p
+        .metadata_mode
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if matches!(mode, MetadataMode::LegacyFallback) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     Json(serde_json::json!({
         "resource": format!("{}/mcp", p.base),
         "authorization_servers": [p.base],
         "scopes_supported": ["read"]
     }))
+    .into_response()
 }
 
 async fn authorize(
@@ -178,6 +238,7 @@ async fn token(
     headers: HeaderMap,
     Form(req): Form<HashMap<String, String>>,
 ) -> Response {
+    p.token_hits.fetch_add(1, Ordering::SeqCst);
     let basic = format!(
         "Basic {}",
         encode_base64(format!("{}:{}", p.client_id, p.client_secret).as_bytes())
@@ -203,7 +264,7 @@ async fn token(
     let (access, expires_in, refresh_token) = if req["grant_type"] == "refresh_token" {
         if p.refreshes.fetch_add(1, Ordering::SeqCst) == 0 {
             assert_eq!(req["refresh_token"], "conf-refresh-1");
-            ("conf-access-2", 1, "conf-refresh-2")
+            ("conf-access-2", 3600, "conf-refresh-2")
         } else {
             assert_eq!(req["refresh_token"], "conf-refresh-2");
             ("conf-access-3", 3600, "conf-refresh-2")
@@ -234,31 +295,30 @@ async fn protect(State(p): State<Provider>, request: Request, next: Next) -> Res
             .unwrap_or_else(PoisonError::into_inner)
             .push(val.to_owned());
     }
+    let allow_second = !p.reject_second_access.load(Ordering::SeqCst);
     if request
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            matches!(
-                v,
-                "Bearer conf-access-1"
-                    | "Bearer conf-access-2"
-                    | "Bearer conf-access-3"
-                    | "Bearer legacy-access"
-            )
+        .is_some_and(|v| match v {
+            "Bearer conf-access-1" | "Bearer conf-access-3" | "Bearer legacy-access" => true,
+            "Bearer conf-access-2" => allow_second,
+            _ => false,
         })
     {
         return next.run(request).await;
     }
-    (
-        StatusCode::UNAUTHORIZED,
-        [(
-            "www-authenticate",
-            format!(
-                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
-                p.base
-            ),
-        )],
-    )
-        .into_response()
+    let mode = p
+        .metadata_mode
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let challenge = match mode {
+        MetadataMode::LegacyFallback => "Bearer".to_owned(),
+        MetadataMode::Normal | MetadataMode::TokenEndpoint(_) => format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+            p.base
+        ),
+    };
+    (StatusCode::UNAUTHORIZED, [("www-authenticate", challenge)]).into_response()
 }

@@ -117,7 +117,9 @@ impl CredentialStore for OAuthStore {
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
         let mut value = serde_json::to_value(&credentials).map_err(auth_error)?;
-        if let Some(secret) = &self.client_secret {
+        if credentials.token_response.is_some()
+            && let Some(secret) = &self.client_secret
+        {
             let object = value
                 .as_object_mut()
                 .ok_or_else(|| auth_error("OAuth credentials must serialize as a JSON object"))?;
@@ -170,10 +172,18 @@ mod tests {
     use crate::config::Credentials;
     use crate::vault::keygen;
 
+    fn sample_token_response() -> rmcp::transport::auth::OAuthTokenResponse {
+        serde_json::from_value(serde_json::json!({
+            "access_token": "sample-access",
+            "token_type": "Bearer"
+        }))
+        .unwrap()
+    }
+
     fn sample_credentials(client_id: &str, received_at: u64) -> StoredCredentials {
         StoredCredentials::new(
             client_id.to_owned(),
-            None,
+            Some(sample_token_response()),
             vec!["read".to_owned()],
             Some(received_at),
         )
@@ -272,5 +282,29 @@ mod tests {
             .await
             .unwrap();
         assert!(store.load_stored().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn omits_client_secret_when_token_response_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path(), Credentials::File, None)
+            .await
+            .unwrap();
+        let binding = "cimd|binding".to_owned();
+        let store = OAuthStore::new(vault, "cimd", binding)
+            .with_client_secret(Zeroizing::new("confidential-secret".to_owned()));
+
+        let stripped = StoredCredentials::new(
+            "https://client.example/metadata.json".to_owned(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .with_issuer(Some("https://other-idp.example".to_owned()));
+        store.save(stripped).await.unwrap();
+
+        let loaded = store.load_stored().await.unwrap().unwrap();
+        assert!(loaded.credentials.token_response.is_none());
+        assert!(loaded.client_secret.is_none());
     }
 }
