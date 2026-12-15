@@ -10,7 +10,7 @@ use rmcp::service::{Peer, RoleClient};
 use super::failure::{Relay, Scope, classify};
 use super::surface::Surface;
 use crate::naming::{MAX_NAME, UPSTREAM_SCOPE, prefixed, resource_uri, template_uri};
-use crate::upstream::{Connection, Connections};
+use crate::upstream::{Connection, Connections, InFlightGuard};
 use crate::vault::Vault;
 
 const MAX_ITEMS: usize = 10_000;
@@ -71,6 +71,18 @@ impl Item for ResourceTemplate {
 pub(super) struct Target {
     pub(super) name: String,
     pub(super) connection: Connection,
+    _in_flight: InFlightGuard,
+}
+
+impl Target {
+    pub(super) fn tracked(name: &str, connection: &Connection) -> Self {
+        let in_flight = connection.track();
+        Self {
+            name: name.to_owned(),
+            connection: connection.clone(),
+            _in_flight: in_flight,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -92,10 +104,7 @@ pub(super) fn targets(
     let Some(scope) = meta.get(UPSTREAM_SCOPE) else {
         let entries = connections
             .iter()
-            .map(|(name, connection)| Target {
-                name: name.clone(),
-                connection: connection.clone(),
-            })
+            .map(|(name, connection)| Target::tracked(name, connection))
             .collect();
         return Ok(Targets::All(entries));
     };
@@ -105,10 +114,7 @@ pub(super) fn targets(
         .and_then(|name| connections.get_key_value(name))
         .ok_or_else(|| Relay::UnknownUpstream.error("unknown upstream"))?;
 
-    Ok(Targets::One(Target {
-        name: name.clone(),
-        connection: connection.clone(),
-    }))
+    Ok(Targets::One(Target::tracked(name, connection)))
 }
 
 pub(super) async fn collect<T: Item>(
@@ -124,11 +130,15 @@ pub(super) async fn collect<T: Item>(
     };
 
     let mut fetches = tokio::task::JoinSet::new();
-    for Target { name, connection } in entries {
+    for Target {
+        name,
+        connection,
+        _in_flight,
+    } in entries
+    {
         let vault = vault.clone();
-        let in_flight = connection.track();
         fetches.spawn(async move {
-            let _in_flight = in_flight;
+            let _in_flight = _in_flight;
             let fetched = tokio::time::timeout(limit, async {
                 let peer = connection.peer(&vault, &name).await?;
                 T::fetch(peer).await
@@ -274,5 +284,29 @@ mod tests {
             assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
             assert_eq!(error.data.unwrap()["relay"], "unknown_upstream");
         }
+    }
+
+    #[tokio::test]
+    async fn targets_hold_in_flight_guards_until_dropped() {
+        let connections = connections();
+        let one = connections["one"].clone();
+        let selected = targets(&connections, &RequestMetaObject::new()).unwrap();
+
+        let retiring = one.clone();
+        let retire = tokio::spawn(async move {
+            retiring
+                .retire(tokio_util::sync::CancellationToken::new())
+                .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!one.is_closed());
+
+        drop(selected);
+        tokio::time::timeout(Duration::from_millis(500), retire)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(one.is_closed());
     }
 }

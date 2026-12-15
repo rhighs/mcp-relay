@@ -20,12 +20,12 @@ use super::failure::{self, Relay, Scope};
 use super::forward;
 use super::legacy;
 use super::parked::Key;
-use super::progressive::{self, MetaTool};
+use super::progressive;
 use super::response;
-use super::state::{AcquiredUpstream, Snapshot, State};
+use super::state::{AcquiredUpstream, CallPlan, Snapshot, State, ToolList};
 use super::surface::Surface;
 use crate::config::Config;
-use crate::naming::{UPSTREAM_SCOPE, parse_resource, prefixed, resource_uri};
+use crate::naming::{parse_resource, resource_uri};
 use crate::vault::Vault;
 
 const INSTRUCTIONS: &str = "Tools and prompts are named upstream__name. Resources are wrapped as mcp-relay://upstream/?uri=<uri> and resource templates as mcp-relay://upstream/raw/<template>. Set _meta \"dev.mcp-relay/upstream\" on a list request to list one upstream. Upstream input requests reach clients only as input_required results; tasks and subscriptions are not exposed by this relay.";
@@ -98,13 +98,11 @@ impl Gateway {
 
     async fn catalogue<T: Item>(
         &self,
-        snapshot: &Snapshot,
         request: Option<PaginatedRequestParams>,
         context: &RequestContext<RoleServer>,
     ) -> Result<Vec<T>, ErrorData> {
         reject_cursor(request)?;
-
-        let targets = aggregate::targets(&snapshot.connections, &context.meta)?;
+        let (snapshot, targets) = self.state.acquire_catalogue(&context.meta)?;
         let surface = Surface::of(context);
 
         Self::admit(
@@ -144,10 +142,16 @@ impl Gateway {
             if !forward::modern(&peer)
                 && let Some((state, responses)) = legacy::relay_resume(&request)
             {
-                let result = self
-                    .state
-                    .parked()
-                    .resume(&state, key, responses, &context.meta, surface)
+                let parked = self.state.parked();
+                let result = parked
+                    .resume(
+                        &state,
+                        key,
+                        &target.connection,
+                        responses,
+                        &context.meta,
+                        surface,
+                    )
                     .await
                     .map_err(|error| classify(&error))?;
                 return map(result, &context.meta, surface, &target.name)
@@ -201,20 +205,18 @@ impl ServerHandler for Gateway {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let snapshot = self.state.snapshot();
-        let tools = if snapshot.progressive_active() && !context.meta.contains_key(UPSTREAM_SCOPE) {
-            reject_cursor(request)?;
-            let fut = progressive::list_tools(
-                snapshot.disclosure,
-                &snapshot.progressive,
-                &snapshot.connections,
-                &self.vault,
-                snapshot.timeout,
-                Surface::of(&context),
-            );
-            Self::admit(&snapshot.permits, &context, fut).await?
-        } else {
-            self.catalogue(&snapshot, request, &context).await?
+        reject_cursor(request)?;
+        let (snapshot, plan) = self.state.acquire_tool_list(&context.meta)?;
+        let surface = Surface::of(&context);
+        let tools = match plan {
+            ToolList::Progressive(entries) => {
+                let fut = progressive::list_tools(&snapshot, entries, &self.vault, surface);
+                Self::admit(&snapshot.permits, &context, fut).await?
+            }
+            ToolList::Catalogue(targets) => {
+                let fut = aggregate::aggregate(targets, &self.vault, snapshot.timeout, surface);
+                Self::admit(&snapshot.permits, &context, fut).await?
+            }
         };
 
         Ok(ListToolsResult {
@@ -225,54 +227,30 @@ impl ServerHandler for Gateway {
 
     async fn call_tool(
         &self,
-        mut request: CallToolRequestParams,
+        request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let snapshot = self.state.snapshot();
-        let (target, key) = if snapshot.progressive_active()
-            && let Some(meta) = progressive::resolve_meta_tool(&snapshot.progressive, &request.name)
-        {
-            if meta != MetaTool::Execute {
+        match self.state.acquire_tool_call(request, &context.meta)? {
+            CallPlan::Discovery(snapshot, discovery) => {
                 let fut = progressive::dispatch_discovery(
-                    meta,
-                    &request,
-                    &snapshot.progressive,
-                    &snapshot.connections,
+                    discovery,
+                    &snapshot,
                     &self.vault,
-                    snapshot.timeout,
                     Surface::of(&context),
                 );
-                return Self::admit(&snapshot.permits, &context, fut).await;
+                Self::admit(&snapshot.permits, &context, fut).await
             }
-            let (server, forwarded) = progressive::prepare_execute(request)?;
-            let target = self.state.acquire_upstream(&server)?;
-            let key = Key::Tool(prefixed(&target.name, &forwarded.name));
-            request = forwarded;
-            (target, key)
-        } else {
-            let key = Key::Tool(request.name.to_string());
-            let route = self.state.acquire_route(&request.name)?;
-            if route.upstream.snapshot.progressive_active() {
-                progressive::check_direct_call(
-                    route.upstream.snapshot.disclosure,
-                    &route.upstream.snapshot.progressive,
-                    &route.upstream.connection,
-                    &context.meta,
-                    &request.name,
-                )?;
+            CallPlan::Forward(target, key, request) => {
+                self.forward_interactive(
+                    &context,
+                    target,
+                    key,
+                    CallToolRequest::new(request).into(),
+                    response::tool,
+                )
+                .await
             }
-            request.name = route.item.into();
-            (route.upstream, key)
-        };
-
-        self.forward_interactive(
-            &context,
-            target,
-            key,
-            CallToolRequest::new(request).into(),
-            response::tool,
-        )
-        .await
+        }
     }
 
     async fn list_prompts(
@@ -280,9 +258,8 @@ impl ServerHandler for Gateway {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        let snapshot = self.state.snapshot();
         Ok(ListPromptsResult {
-            prompts: self.catalogue(&snapshot, request, &context).await?,
+            prompts: self.catalogue(request, &context).await?,
             ..Default::default()
         })
     }
@@ -311,9 +288,8 @@ impl ServerHandler for Gateway {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let snapshot = self.state.snapshot();
         Ok(ListResourcesResult {
-            resources: self.catalogue(&snapshot, request, &context).await?,
+            resources: self.catalogue(request, &context).await?,
             ..Default::default()
         })
     }
@@ -323,9 +299,8 @@ impl ServerHandler for Gateway {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        let snapshot = self.state.snapshot();
         Ok(ListResourceTemplatesResult {
-            resource_templates: self.catalogue(&snapshot, request, &context).await?,
+            resource_templates: self.catalogue(request, &context).await?,
             ..Default::default()
         })
     }

@@ -17,6 +17,40 @@ use crate::config::Credentials;
 
 pub(crate) type Fingerprint = [u8; 32];
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Fingerprints {
+    pub(crate) entries: BTreeMap<String, Fingerprint>,
+    pub(crate) unreadable: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FingerprintState {
+    Missing,
+    Present(Fingerprint),
+    Unreadable,
+}
+
+impl Fingerprints {
+    fn state(&self, name: &str) -> FingerprintState {
+        if let Some(fingerprint) = self.entries.get(name) {
+            FingerprintState::Present(*fingerprint)
+        } else if self.unreadable.contains(name) {
+            FingerprintState::Unreadable
+        } else {
+            FingerprintState::Missing
+        }
+    }
+
+    pub(crate) fn invalidated(&self, next: &Self, name: &str, vault: &Vault) -> bool {
+        let old = self.state(name);
+        let new = next.state(name);
+        if old == new {
+            return false;
+        }
+        !matches!(new, FingerprintState::Present(fp) if vault.consume_self_write(name, &fp))
+    }
+}
+
 const MAX_SELF_WRITES: usize = 16;
 
 pub(crate) fn sha256(bytes: &[u8]) -> Fingerprint {
@@ -180,17 +214,14 @@ impl Vault {
         }
     }
 
-    pub(crate) async fn fingerprints(
-        &self,
-        names: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, Fingerprint>> {
+    pub(crate) async fn fingerprints(&self, names: &BTreeSet<String>) -> Result<Fingerprints> {
         match &self.backend {
             Backend::Encrypted(vault) => vault.fingerprints(names).await,
             Backend::Plaintext(store) => store.fingerprints(names).await,
         }
     }
 
-    pub(crate) fn consume_self_write(&self, name: &str, fingerprint: &Fingerprint) -> bool {
+    fn consume_self_write(&self, name: &str, fingerprint: &Fingerprint) -> bool {
         self.self_writes.consume(name, fingerprint)
     }
 }
@@ -251,18 +282,20 @@ mod tests {
             let external = Vault::open(home, storage, key_file).await.unwrap();
             let names = BTreeSet::from(["alpha".to_owned(), "beta".to_owned()]);
 
-            assert!(daemon.fingerprints(&names).await.unwrap().is_empty());
+            let empty = daemon.fingerprints(&names).await.unwrap();
+            assert!(empty.entries.is_empty() && empty.unreadable.is_empty());
 
             external.write("alpha", "alpha|b", b"tok-1").await.unwrap();
             external.write("beta", "beta|b", b"tok-beta").await.unwrap();
             let first = daemon.fingerprints(&names).await.unwrap();
-            assert_eq!(first.len(), 2);
-            assert!(!daemon.consume_self_write("alpha", &first["alpha"]));
+            assert_eq!(first.entries.len(), 2);
+            assert!(first.unreadable.is_empty());
+            assert!(!daemon.consume_self_write("alpha", &first.entries["alpha"]));
 
             external.write("alpha", "alpha|b", b"tok-2").await.unwrap();
             let rotated = daemon.fingerprints(&names).await.unwrap();
-            assert_ne!(rotated["alpha"], first["alpha"]);
-            assert_eq!(rotated["beta"], first["beta"]);
+            assert_ne!(rotated.entries["alpha"], first.entries["alpha"]);
+            assert_eq!(rotated.entries["beta"], first.entries["beta"]);
 
             daemon
                 .write_json(
@@ -273,9 +306,9 @@ mod tests {
                 .await
                 .unwrap();
             let refreshed = daemon.fingerprints(&names).await.unwrap();
-            assert_ne!(refreshed["alpha"], rotated["alpha"]);
-            assert!(daemon.consume_self_write("alpha", &refreshed["alpha"]));
-            assert!(!daemon.consume_self_write("alpha", &refreshed["alpha"]));
+            assert_ne!(refreshed.entries["alpha"], rotated.entries["alpha"]);
+            assert!(daemon.consume_self_write("alpha", &refreshed.entries["alpha"]));
+            assert!(!daemon.consume_self_write("alpha", &refreshed.entries["alpha"]));
 
             daemon
                 .write_json(
@@ -287,11 +320,11 @@ mod tests {
                 .unwrap();
             let before_remove = daemon.fingerprints(&names).await.unwrap();
             daemon.remove("alpha").await.unwrap();
-            assert!(!daemon.consume_self_write("alpha", &before_remove["alpha"]));
+            assert!(!daemon.consume_self_write("alpha", &before_remove.entries["alpha"]));
 
             let after_remove = daemon.fingerprints(&names).await.unwrap();
-            assert!(!after_remove.contains_key("alpha"));
-            assert_eq!(after_remove["beta"], first["beta"]);
+            assert!(!after_remove.entries.contains_key("alpha"));
+            assert_eq!(after_remove.entries["beta"], first.entries["beta"]);
         }
     }
 }

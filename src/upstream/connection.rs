@@ -34,6 +34,7 @@ struct ConnectionInner {
     state: Mutex<ConnectionState>,
     drained: Notify,
     reconnect: Semaphore,
+    evicted: CancellationToken,
     closing: CancellationToken,
 }
 
@@ -66,6 +67,7 @@ impl Connection {
             state: Mutex::new(ConnectionState::default()),
             drained: Notify::new(),
             reconnect: Semaphore::new(1),
+            evicted: CancellationToken::new(),
             closing: CancellationToken::new(),
         }))
     }
@@ -93,6 +95,14 @@ impl Connection {
 
     pub(crate) fn inbox(&self) -> &Inbox {
         &self.0.inbox
+    }
+
+    pub(crate) fn evict(&self) {
+        self.0.evicted.cancel();
+    }
+
+    pub(crate) fn eviction_token(&self) -> CancellationToken {
+        self.0.evicted.child_token()
     }
 
     pub(crate) fn track(&self) -> InFlightGuard {
@@ -134,6 +144,7 @@ impl Connection {
     }
 
     pub(crate) async fn close(&self) {
+        self.0.evicted.cancel();
         self.0.closing.cancel();
 
         let client = {
@@ -304,6 +315,35 @@ mod tests {
         assert!(!connection.is_closed());
 
         shutdown.cancel();
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(connection.is_closed());
+    }
+
+    #[tokio::test]
+    async fn evict_cancels_derived_tokens_without_closing_draining_calls() {
+        let connection = sample_connection();
+        let guard = connection.track();
+        let first = connection.eviction_token();
+        let second = connection.eviction_token();
+
+        first.cancel();
+        assert!(!second.is_cancelled());
+
+        connection.evict();
+        assert!(second.is_cancelled());
+        assert!(!connection.is_closed());
+
+        let retiring = connection.clone();
+        let task = tokio::spawn(async move {
+            retiring.retire(CancellationToken::new()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!connection.is_closed());
+
+        drop(guard);
         tokio::time::timeout(Duration::from_millis(500), task)
             .await
             .unwrap()

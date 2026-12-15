@@ -46,7 +46,7 @@ pub(crate) async fn run(
         vault,
         gateway.clone(),
     )
-    .await?;
+    .await;
     let reload_signal = ReloadSignal::register();
 
     let mcp_stop = CancellationToken::new();

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::{Fingerprint, SelfWrites};
+use super::{Fingerprint, Fingerprints, SelfWrites};
 
 pub(crate) const CREDENTIALS_FILE: &str = "credentials.json";
 
@@ -104,12 +104,9 @@ impl PlaintextStore {
         self.update_entry(name, None).await
     }
 
-    pub(super) async fn fingerprints(
-        &self,
-        names: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, Fingerprint>> {
+    pub(super) async fn fingerprints(&self, names: &BTreeSet<String>) -> Result<Fingerprints> {
         if names.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(Fingerprints::default());
         }
 
         for name in names {
@@ -117,10 +114,12 @@ impl PlaintextStore {
         }
 
         let entries = self.load_entries().await?;
-        let mut result = BTreeMap::new();
+        let mut result = Fingerprints::default();
         for name in names {
             if let Some(value) = entries.get(name) {
-                result.insert(name.clone(), fingerprint_value(value)?);
+                result
+                    .entries
+                    .insert(name.clone(), fingerprint_value(value)?);
             }
         }
 
@@ -137,7 +136,8 @@ impl PlaintextStore {
         };
         let bytes = Zeroizing::new(bytes);
 
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {CREDENTIALS_FILE}"))
+        serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid JSON in {CREDENTIALS_FILE}"))
     }
 
     async fn update_entry(&self, name: &str, value: Option<Value>) -> Result<()> {
@@ -309,5 +309,29 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn load_entries_sanitizes_malformed_json_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PlaintextStore::new(directory.path());
+        let secret = "ghp_top_level_secret_value";
+        crate::storage::write_private(
+            &directory.path().join(CREDENTIALS_FILE),
+            format!("\"{secret}\"").as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let read_err = store.read_string("alpha").await.unwrap_err();
+        let read_msg = format!("{read_err:#}");
+        assert!(read_msg.contains("invalid JSON in credentials.json"));
+        assert!(!read_msg.contains(secret));
+
+        let names = BTreeSet::from(["alpha".to_owned()]);
+        let fp_err = store.fingerprints(&names).await.unwrap_err();
+        let fp_msg = format!("{fp_err:#}");
+        assert!(fp_msg.contains("invalid JSON in credentials.json"));
+        assert!(!fp_msg.contains(secret));
     }
 }

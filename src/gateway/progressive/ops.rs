@@ -130,18 +130,12 @@ pub(super) fn parse_search(
             let (name, connection) = connections
                 .get_key_value(server)
                 .ok_or_else(|| Relay::UnknownUpstream.error("unknown upstream"))?;
-            Targets::One(Target {
-                name: name.clone(),
-                connection: connection.clone(),
-            })
+            Targets::One(Target::tracked(name, connection))
         }
         None => Targets::All(
             connections
                 .iter()
-                .map(|(name, connection)| Target {
-                    name: name.clone(),
-                    connection: connection.clone(),
-                })
+                .map(|(name, connection)| Target::tracked(name, connection))
                 .collect(),
         ),
     };

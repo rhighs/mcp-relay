@@ -12,7 +12,6 @@ use rmcp::service::{
 };
 use serde::Deserialize;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 use super::failure::URL_ELICITATION_REQUIRED;
 use super::forward::{Abandon, RelayMeta, forward_progress, forwarded_meta, send_direct};
@@ -232,7 +231,7 @@ pub(super) async fn send_legacy(
         });
 
     let (steps_tx, steps_rx) = mpsc::channel(1);
-    let done = CancellationToken::new();
+    let done = connection.eviction_token();
     let created = Instant::now();
 
     tokio::spawn(
@@ -251,6 +250,7 @@ pub(super) async fn send_legacy(
 
     let call = Call {
         key,
+        connection: connection.clone(),
         steps: steps_rx,
         done,
         created,

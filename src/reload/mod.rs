@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -11,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Credentials, Disclosure};
 use crate::gateway::Gateway;
-use crate::vault::{Fingerprint, Vault, sha256};
+use crate::vault::{Fingerprint, Fingerprints, Vault, sha256};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -79,16 +82,39 @@ impl ReloadSignal {
 #[derive(Debug, Default)]
 struct Warnings {
     config: Option<String>,
-    credentials: Option<String>,
+    credentials: bool,
+    unreadable: BTreeSet<String>,
     listen: Option<SocketAddr>,
     backend: Option<Credentials>,
+}
+
+impl Warnings {
+    fn credentials_failed(&mut self) {
+        if !self.credentials {
+            tracing::warn!("skipping credential reload: failed to read credentials");
+            self.credentials = true;
+        }
+    }
+
+    fn credentials_ok(&mut self, unreadable: &BTreeSet<String>) {
+        self.credentials = false;
+        self.unreadable.retain(|name| unreadable.contains(name));
+        for name in unreadable {
+            if self.unreadable.insert(name.clone()) {
+                tracing::warn!(
+                    upstream = name,
+                    "upstream credentials unreadable; check file permissions and integrity"
+                );
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 struct ReloaderState {
     config: Config,
     config_hash: Fingerprint,
-    fingerprints: BTreeMap<String, Fingerprint>,
+    fingerprints: Fingerprints,
     listen: SocketAddr,
     credentials: Credentials,
     warnings: Warnings,
@@ -113,12 +139,22 @@ impl Reloader {
         disclosure_override: Option<Disclosure>,
         vault: Vault,
         gateway: Gateway,
-    ) -> Result<Self> {
-        let fingerprints = vault.fingerprints(&enabled_names(&loaded.config)).await?;
+    ) -> Self {
+        let mut warnings = Warnings::default();
+        let fingerprints = match vault.fingerprints(&enabled_names(&loaded.config)).await {
+            Ok(fingerprints) => {
+                warnings.credentials_ok(&fingerprints.unreadable);
+                fingerprints
+            }
+            Err(_) => {
+                warnings.credentials_failed();
+                Fingerprints::default()
+            }
+        };
         let listen = loaded.config.listen;
         let credentials = loaded.config.credentials;
 
-        Ok(Self(Arc::new(ReloaderInner {
+        Self(Arc::new(ReloaderInner {
             home,
             disclosure_override,
             vault,
@@ -129,9 +165,9 @@ impl Reloader {
                 fingerprints,
                 listen,
                 credentials,
-                warnings: Warnings::default(),
+                warnings,
             }),
-        })))
+        }))
     }
 
     pub(crate) async fn sync(&self) {
@@ -142,26 +178,21 @@ impl Reloader {
 
         let invalidated = match self.0.vault.fingerprints(&names).await {
             Ok(next_fingerprints) => {
-                state.warnings.credentials = None;
+                state.warnings.credentials_ok(&next_fingerprints.unreadable);
                 let invalidated = names
                     .iter()
                     .filter(|name| {
-                        let old = state.fingerprints.get(*name);
-                        let new = next_fingerprints.get(*name);
-                        old != new
-                            && !new.is_some_and(|fp| self.0.vault.consume_self_write(name, fp))
+                        state
+                            .fingerprints
+                            .invalidated(&next_fingerprints, name, &self.0.vault)
                     })
                     .cloned()
                     .collect();
                 state.fingerprints = next_fingerprints;
                 invalidated
             }
-            Err(error) => {
-                warn_once(
-                    &mut state.warnings.credentials,
-                    &format!("{error:#}"),
-                    "skipping credential reload: failed to read credentials",
-                );
+            Err(_) => {
+                state.warnings.credentials_failed();
                 BTreeSet::new()
             }
         };
@@ -294,158 +325,3 @@ const _: fn() = || {
         assert_future_send(reloader.watch(stop, signal));
     };
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{Auth, Upstream, UpstreamDisclosure};
-    use crate::vault::{CREDENTIALS_FILE, keygen};
-
-    fn http_upstream(url: &str, auth: Auth) -> Upstream {
-        Upstream::Http {
-            url: url.into(),
-            auth,
-            enabled: true,
-            disclosure: UpstreamDisclosure::Inherit,
-        }
-    }
-
-    async fn setup(
-        home: &Path,
-        key: Option<&Path>,
-        disclosure: Option<Disclosure>,
-    ) -> (Vault, Gateway, Reloader) {
-        let loaded = load_initial(home, disclosure).await.unwrap();
-        let vault = Vault::open(home, loaded.config.credentials, key)
-            .await
-            .unwrap();
-        let gateway = Gateway::new(&loaded.config, vault.clone());
-        let reloader = Reloader::new(
-            home.into(),
-            loaded,
-            disclosure,
-            vault.clone(),
-            gateway.clone(),
-        )
-        .await
-        .unwrap();
-        (vault, gateway, reloader)
-    }
-
-    async fn write_oauth(vault: &Vault, binding: &str, token: &str) {
-        vault
-            .write_json(
-                "oauth",
-                binding,
-                &serde_json::json!({"access_token": token}),
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn skips_invalid_config_recovers_and_preserves_disclosure_override() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.upstreams.insert(
-            "alpha".into(),
-            http_upstream("https://alpha.test/mcp", Auth::Bearer),
-        );
-        config.save(dir.path()).await.unwrap();
-
-        let (_, gateway, reloader) = setup(dir.path(), None, Some(Disclosure::Progressive)).await;
-        let original = gateway.connection("alpha").unwrap();
-        assert_eq!(gateway.disclosure(), Disclosure::Progressive);
-
-        tokio::fs::write(dir.path().join("config.toml"), b"broken = [toml")
-            .await
-            .unwrap();
-        reloader.sync().await;
-        assert!(
-            gateway
-                .connection("alpha")
-                .unwrap()
-                .same_instance(&original)
-        );
-        assert!(!original.is_closed());
-        assert_eq!(gateway.disclosure(), Disclosure::Progressive);
-
-        config.upstreams.insert(
-            "beta".into(),
-            http_upstream("https://beta.test/mcp", Auth::Bearer),
-        );
-        config.disclosure = Disclosure::Flat;
-        config.listen = "127.0.0.1:7999".parse().unwrap();
-        config.credentials = Credentials::Vault;
-        config.save(dir.path()).await.unwrap();
-
-        reloader.sync().await;
-        assert!(
-            gateway
-                .connection("alpha")
-                .unwrap()
-                .same_instance(&original)
-        );
-        assert!(gateway.connection("beta").is_some());
-        assert_eq!(gateway.disclosure(), Disclosure::Progressive);
-        gateway.close().await;
-    }
-
-    #[tokio::test]
-    async fn absorbs_self_writes_evicts_external_updates_and_skips_invalid_credentials() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = dir.path().join("key");
-        keygen(&key).await.unwrap();
-
-        for (sub, storage, key_file) in [
-            ("file", Credentials::File, None),
-            ("vault", Credentials::Vault, Some(key.as_path())),
-        ] {
-            let home = dir.path().join(sub);
-            let upstream = http_upstream("https://oauth.test/mcp", Auth::Oauth);
-            let binding = upstream.binding("oauth").unwrap();
-            let mut config = Config {
-                credentials: storage,
-                ..Config::default()
-            };
-            config.upstreams.insert("oauth".into(), upstream);
-            config.save(&home).await.unwrap();
-
-            let external = Vault::open(&home, storage, key_file).await.unwrap();
-            write_oauth(&external, &binding, "v1").await;
-
-            let (daemon, gateway, reloader) = setup(&home, key_file, None).await;
-            let first = gateway.connection("oauth").unwrap();
-
-            write_oauth(&daemon, &binding, "v2").await;
-            reloader.sync().await;
-            assert!(gateway.connection("oauth").unwrap().same_instance(&first));
-            assert!(!first.is_closed());
-
-            write_oauth(&external, &binding, "v3").await;
-            reloader.sync().await;
-            let second = gateway.connection("oauth").unwrap();
-            assert!(!second.same_instance(&first));
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            assert!(first.is_closed());
-
-            external.remove("oauth").await.unwrap();
-            reloader.sync().await;
-            let third = gateway.connection("oauth").unwrap();
-            assert!(!third.same_instance(&second));
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            assert!(second.is_closed());
-
-            if storage == Credentials::File {
-                crate::storage::write_private(&home.join(CREDENTIALS_FILE), b"{corrupt")
-                    .await
-                    .unwrap();
-                reloader.sync().await;
-                assert!(gateway.connection("oauth").unwrap().same_instance(&third));
-                assert!(!third.is_closed());
-            }
-
-            gateway.close().await;
-        }
-    }
-}
