@@ -11,17 +11,18 @@ use rmcp::model::{
     Implementation, ProtocolVersion, UrlElicitationCapability,
 };
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService};
-use rmcp::transport::auth::{
-    AuthClient, AuthorizationManager, AuthorizationMetadataSource, CredentialStore,
-    OAuthClientConfig,
-};
+use rmcp::transport::auth::{AuthClient, AuthorizationManager, CredentialStore, OAuthClientConfig};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{IntoTransport, StreamableHttpClientTransport};
 use rmcp::{ClientLifecycleMode, ClientServiceExt};
 
 use super::inbox::UpstreamClient;
+use super::oauth::{
+    BindingVerdict, OAuthClientKind, RegistrationCheck, check_oauth_issuer,
+    check_oauth_token_endpoint, verify_oauth_metadata,
+};
 use super::stdio::spawn_stdio;
-use crate::config::{Auth, Upstream, validate_oauth_endpoint};
+use crate::config::{Auth, Upstream};
 use crate::storage::{LoadedOAuth, OAuthStore};
 use crate::vault::Vault;
 
@@ -162,6 +163,7 @@ pub(crate) async fn connect<S: Handler>(
                 let Some(LoadedOAuth {
                     credentials,
                     client_secret,
+                    token_endpoint: stored_token_endpoint,
                 }) = store.load_stored().await?
                 else {
                     bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
@@ -179,34 +181,44 @@ pub(crate) async fn connect<S: Handler>(
                 let resolution = authorization
                     .resolve_metadata_from_challenge(challenge.as_deref())
                     .await?;
-                validate_oauth_endpoint(
+                let source = resolution.source;
+                let metadata = verify_oauth_metadata(
                     url,
-                    &resolution.metadata.authorization_endpoint,
-                    "OAuth authorization endpoint",
-                )?;
-                validate_oauth_endpoint(
-                    url,
-                    &resolution.metadata.token_endpoint,
-                    "OAuth token endpoint",
-                )?;
+                    resolution.metadata,
+                    source,
+                    RegistrationCheck::Skip,
+                )
+                .await?;
                 if check_oauth_issuer(
                     stored_issuer.as_deref(),
-                    resolution.metadata.issuer.as_deref(),
-                    resolution.source,
+                    metadata.issuer.as_deref(),
+                    source,
                     client_kind,
-                ) == IssuerVerdict::RejectAndClear
+                ) == BindingVerdict::RejectAndClear
                 {
                     store.clear().await?;
                     bail!(
                         "OAuth authorization server issuer changed for {name}; run mcp-relay auth login {name}"
                     );
                 }
+                if check_oauth_token_endpoint(
+                    stored_token_endpoint.as_deref(),
+                    &metadata.token_endpoint,
+                    client_kind,
+                ) == BindingVerdict::RejectAndClear
+                {
+                    store.clear().await?;
+                    bail!(
+                        "OAuth token endpoint changed for {name}; run mcp-relay auth login {name}"
+                    );
+                }
 
                 if let Some(secret) = client_secret.clone() {
                     store = store.with_client_secret(secret);
                 }
+                store = store.with_token_endpoint(metadata.token_endpoint.clone());
                 authorization.set_credential_store(store);
-                authorization.set_metadata(resolution.metadata);
+                authorization.set_metadata(metadata);
                 if !authorization.initialize_from_store().await? {
                     bail!("missing OAuth credential for {name}; run mcp-relay auth login {name}");
                 }
@@ -234,55 +246,6 @@ pub(crate) async fn connect<S: Handler>(
             })
             .await
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OAuthClientKind {
-    Public,
-    Confidential,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IssuerVerdict {
-    Allow,
-    RejectAndClear,
-}
-
-fn normalize_issuer(issuer: &str) -> &str {
-    issuer
-        .strip_suffix('/')
-        .filter(|without_slash| {
-            url::Url::parse(without_slash)
-                .map(|url| url.path().is_empty() || url.path() == "/")
-                .unwrap_or(false)
-        })
-        .unwrap_or(issuer)
-}
-
-fn check_oauth_issuer(
-    stored_issuer: Option<&str>,
-    resolved_issuer: Option<&str>,
-    source: AuthorizationMetadataSource,
-    client_kind: OAuthClientKind,
-) -> IssuerVerdict {
-    let stored = stored_issuer
-        .filter(|value| !value.trim().is_empty())
-        .map(normalize_issuer);
-    let resolved = match source {
-        AuthorizationMetadataSource::LegacyEndpointFallback => None,
-        _ => resolved_issuer
-            .filter(|value| !value.trim().is_empty())
-            .map(normalize_issuer),
-    };
-
-    match (client_kind, stored, resolved) {
-        (_, Some(_), None) => IssuerVerdict::RejectAndClear,
-        (OAuthClientKind::Confidential, None, Some(_)) => IssuerVerdict::RejectAndClear,
-        (OAuthClientKind::Confidential, Some(stored), Some(resolved)) if stored != resolved => {
-            IssuerVerdict::RejectAndClear
-        }
-        _ => IssuerVerdict::Allow,
     }
 }
 

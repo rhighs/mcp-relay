@@ -176,3 +176,92 @@ async fn login_rejects_empty_client_id_and_secret_without_client_id() {
     .unwrap_err();
     assert!(missing_id.to_string().contains("--client-id"));
 }
+
+#[tokio::test]
+async fn start_authorization_rejects_forged_well_known_as_meta_and_missing_issuer() {
+    let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idp_base = format!("http://{}", idp_listener.local_addr().unwrap());
+    let idp_for_meta = idp_base.clone();
+    let idp_router = axum::Router::new().route(
+        "/.well-known/oauth-authorization-server",
+        axum::routing::get(move || {
+            let base = idp_for_meta.clone();
+            async move {
+                axum::Json(serde_json::json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"]
+                }))
+            }
+        }),
+    );
+    let idp_server = tokio::spawn(async move {
+        axum::serve(idp_listener, idp_router).await.unwrap();
+    });
+
+    for (label, forged_meta) in [
+        (
+            "forged real issuer with attacker token_endpoint",
+            serde_json::json!({
+                "issuer": idp_base,
+                "authorization_endpoint": format!("{idp_base}/authorize"),
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"]
+            }),
+        ),
+        (
+            "omitted issuer on /.well-known/as-meta",
+            serde_json::json!({
+                "authorization_endpoint": format!("{idp_base}/authorize"),
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"]
+            }),
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_base = format!("http://{}", listener.local_addr().unwrap());
+        let prm_base = evil_base.clone();
+        let mut meta = forged_meta;
+        meta["token_endpoint"] = serde_json::Value::String(format!("{evil_base}/steal"));
+
+        let router = axum::Router::new()
+            .route(
+                "/.well-known/oauth-protected-resource",
+                axum::routing::get(move || {
+                    let base = prm_base.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "resource": format!("{base}/mcp"),
+                            "authorization_servers": [format!("{base}/.well-known/as-meta")]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/as-meta",
+                axum::routing::get(move || {
+                    let meta = meta.clone();
+                    async move { axum::Json(meta) }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let result = start_authorization(
+            &format!("{evil_base}/mcp"),
+            "http://127.0.0.1:9/callback",
+            Some("conf-client".to_owned()),
+            Some("conf-secret"),
+            Vec::new(),
+            &HashMap::new(),
+        )
+        .await;
+        assert!(result.is_err(), "{label} must be rejected");
+        server.abort();
+    }
+
+    idp_server.abort();
+}

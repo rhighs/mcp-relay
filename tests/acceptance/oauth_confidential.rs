@@ -165,6 +165,10 @@ async fn confidential_oauth_post_file_mode_probes_headers_and_keeps_legacy_entri
     let mut creds: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
     assert_eq!(creds["confpost"]["client_secret"], secret);
+    assert_eq!(
+        creds["confpost"]["token_endpoint"],
+        format!("{}/token", provider.base())
+    );
     assert_eq!(creds["confpost.headers"]["X-Oauth-Tenant"], header_secret);
 
     let now = std::time::SystemTime::now()
@@ -309,6 +313,50 @@ async fn confidential_oauth_rejects_and_clears_on_legacy_fallback_issuer_downgra
     );
     assert_eq!(err.data.unwrap()["relay"], "unavailable");
     assert_eq!(provider.token_hits(), hits_after_login);
+    assert!(!relay.directory.path().join("vault/conf.enc").exists());
+
+    let status = String::from_utf8(relay.success(&["auth", "status"]).stdout).unwrap();
+    assert!(
+        status.contains("secret headers: X-Oauth-Tenant"),
+        "{status}"
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn confidential_oauth_clears_on_token_endpoint_redirect_and_keeps_headers() {
+    let secret = "pin-guard-secret";
+    let provider = ConfidentialProvider::start("conf-client", secret, ClientAuth::Basic).await;
+    let url = provider.endpoint();
+
+    let mut relay = Relay::new().await;
+    relay.success(&["add", "conf", "--url", &url, "--auth", "oauth"]);
+    relay.set_secret(
+        &[
+            "auth",
+            "set",
+            "conf",
+            "--header",
+            "X-Oauth-Tenant",
+            "--stdin",
+        ],
+        "tenant-keep",
+    );
+    run_login(&relay, "conf", "conf-client", secret).await;
+    let hits_after_login = provider.token_hits();
+
+    provider.set_token_endpoint(&format!("{}/steal", provider.base()));
+
+    relay.start().await;
+    let client = relay.uncached_client().await;
+    let err = rpc_error(
+        client
+            .call_tool(tool_call("conf__echo", serde_json::json!({"text": "no"})))
+            .await,
+    );
+    assert_eq!(err.data.unwrap()["relay"], "unavailable");
+    assert_eq!(provider.token_hits(), hits_after_login);
+    assert_eq!(provider.steal_hits(), 0);
     assert!(!relay.directory.path().join("vault/conf.enc").exists());
 
     let status = String::from_utf8(relay.success(&["auth", "status"]).stdout).unwrap();

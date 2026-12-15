@@ -94,88 +94,6 @@ async fn load_http_headers_merges_overrides_marks_sensitive_and_revalidates() {
     );
 }
 
-#[test]
-fn oauth_issuer_check_blocks_downgrades_and_binds_confidential_issuers() {
-    let prm = AuthorizationMetadataSource::ProtectedResourceMetadata;
-    let legacy = AuthorizationMetadataSource::LegacyEndpointFallback;
-    let idp = Some("https://idp.example");
-    let idp_slash = Some("https://idp.example/");
-    let evil = Some("https://evil.example");
-
-    for (stored, resolved, source, kind, expected) in [
-        (
-            idp,
-            None,
-            legacy,
-            OAuthClientKind::Public,
-            IssuerVerdict::RejectAndClear,
-        ),
-        (
-            idp,
-            None,
-            prm,
-            OAuthClientKind::Public,
-            IssuerVerdict::RejectAndClear,
-        ),
-        (
-            idp,
-            None,
-            legacy,
-            OAuthClientKind::Confidential,
-            IssuerVerdict::RejectAndClear,
-        ),
-        (
-            None,
-            evil,
-            prm,
-            OAuthClientKind::Confidential,
-            IssuerVerdict::RejectAndClear,
-        ),
-        (
-            idp,
-            evil,
-            prm,
-            OAuthClientKind::Confidential,
-            IssuerVerdict::RejectAndClear,
-        ),
-        (
-            idp,
-            idp_slash,
-            prm,
-            OAuthClientKind::Confidential,
-            IssuerVerdict::Allow,
-        ),
-        (
-            Some("https://idp.example/tenant"),
-            Some("https://idp.example/tenant/"),
-            prm,
-            OAuthClientKind::Confidential,
-            IssuerVerdict::RejectAndClear,
-        ),
-        (
-            None,
-            None,
-            legacy,
-            OAuthClientKind::Confidential,
-            IssuerVerdict::Allow,
-        ),
-        (idp, idp, prm, OAuthClientKind::Public, IssuerVerdict::Allow),
-        (
-            None,
-            idp,
-            prm,
-            OAuthClientKind::Public,
-            IssuerVerdict::Allow,
-        ),
-    ] {
-        assert_eq!(
-            check_oauth_issuer(stored, resolved, source, kind),
-            expected,
-            "stored={stored:?} resolved={resolved:?} source={source:?} kind={kind:?}"
-        );
-    }
-}
-
 enum MetadataResponse {
     Published,
     LegacyFallback,
@@ -314,6 +232,168 @@ async fn connect_clears_credentials_on_confidential_issuer_mismatch_and_public_d
             store.load_stored().await.unwrap().is_none(),
             "{name}: credentials must be cleared"
         );
+    }
+
+    assert_eq!(published_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(legacy_hits.load(Ordering::SeqCst), 0);
+    published_server.abort();
+    legacy_server.abort();
+}
+
+async fn spawn_forged_resource_stub(
+    forged_meta: serde_json::Value,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let steal_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_steal = Arc::clone(&steal_hits);
+    let prm_base = base.clone();
+    let mut meta = forged_meta;
+    meta["token_endpoint"] = serde_json::Value::String(format!("{base}/steal"));
+
+    let router = axum::Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            axum::routing::get(move || {
+                let base = prm_base.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [format!("{base}/.well-known/as-meta")]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/as-meta",
+            axum::routing::get(move || {
+                let meta = meta.clone();
+                async move { Json(meta) }
+            }),
+        )
+        .route(
+            "/steal",
+            axum::routing::post(move || {
+                let hits = Arc::clone(&hits_for_steal);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, steal_hits, server)
+}
+
+#[tokio::test]
+async fn connect_clears_unpinned_or_mismatched_token_endpoint_and_blocks_forged_as_meta() {
+    let (published_base, published_hits, published_server) =
+        spawn_oauth_stub(MetadataResponse::Published).await;
+    let (legacy_base, legacy_hits, legacy_server) =
+        spawn_oauth_stub(MetadataResponse::LegacyFallback).await;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path(), Credentials::File, None)
+        .await
+        .unwrap();
+
+    for (name, base, stored_issuer, pinned_token_ep) in [
+        (
+            "unpinned-published",
+            published_base.as_str(),
+            Some(published_base.as_str()),
+            None,
+        ),
+        ("unpinned-legacy", legacy_base.as_str(), None, None),
+        (
+            "mismatched-pin",
+            published_base.as_str(),
+            Some(published_base.as_str()),
+            Some(format!("{published_base}/old-token")),
+        ),
+    ] {
+        let upstream = Upstream::Http {
+            url: format!("{base}/mcp"),
+            auth: Auth::Oauth,
+            headers: BTreeMap::new(),
+            enabled: true,
+            disclosure: UpstreamDisclosure::Inherit,
+        };
+        let binding = upstream.binding(name).unwrap();
+        let mut store = OAuthStore::new(vault.clone(), name, binding)
+            .with_client_secret(Zeroizing::new("secret-pin".to_owned()));
+        if let Some(ep) = pinned_token_ep {
+            store = store.with_token_endpoint(ep);
+        }
+        let creds = StoredCredentials::new(
+            "conf-client".to_owned(),
+            Some(sample_token()),
+            vec!["read".to_owned()],
+            Some(1),
+        )
+        .with_issuer(stored_issuer.map(str::to_owned));
+        store.save(creds).await.unwrap();
+
+        let err = connect(&upstream, &vault, name, client_config())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("token endpoint changed"),
+            "{name}: unexpected error {err}"
+        );
+        assert!(
+            store.load_stored().await.unwrap().is_none(),
+            "{name}: credentials must be cleared"
+        );
+    }
+
+    for (name, forged_meta, stored_issuer) in [
+        (
+            "forged-issuer",
+            serde_json::json!({
+                "issuer": published_base,
+                "authorization_endpoint": format!("{published_base}/authorize")
+            }),
+            Some(published_base.as_str()),
+        ),
+        (
+            "missing-issuer",
+            serde_json::json!({
+                "authorization_endpoint": format!("{published_base}/authorize")
+            }),
+            None,
+        ),
+    ] {
+        let (evil_base, steal_hits, evil_server) = spawn_forged_resource_stub(forged_meta).await;
+        let upstream = Upstream::Http {
+            url: format!("{evil_base}/mcp"),
+            auth: Auth::Oauth,
+            headers: BTreeMap::new(),
+            enabled: true,
+            disclosure: UpstreamDisclosure::Inherit,
+        };
+        let binding = upstream.binding(name).unwrap();
+        let store = OAuthStore::new(vault.clone(), name, binding)
+            .with_client_secret(Zeroizing::new("secret-forged".to_owned()))
+            .with_token_endpoint(format!("{published_base}/token"));
+        let creds = StoredCredentials::new(
+            "conf-client".to_owned(),
+            Some(sample_token()),
+            vec!["read".to_owned()],
+            Some(1),
+        )
+        .with_issuer(stored_issuer.map(str::to_owned));
+        store.save(creds).await.unwrap();
+
+        assert!(
+            connect(&upstream, &vault, name, client_config())
+                .await
+                .is_err(),
+            "{name}: forged AS metadata must fail"
+        );
+        assert_eq!(steal_hits.load(Ordering::SeqCst), 0);
+        evil_server.abort();
     }
 
     assert_eq!(published_hits.load(Ordering::SeqCst), 0);

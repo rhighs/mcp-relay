@@ -13,9 +13,12 @@ const REFRESH_LOCK_WAIT: Duration = Duration::from_secs(300);
 
 const CLIENT_SECRET_FIELD: &str = "client_secret";
 
+const TOKEN_ENDPOINT_FIELD: &str = "token_endpoint";
+
 pub(crate) struct LoadedOAuth {
     pub(crate) credentials: StoredCredentials,
     pub(crate) client_secret: Option<Zeroizing<String>>,
+    pub(crate) token_endpoint: Option<String>,
 }
 
 impl fmt::Debug for LoadedOAuth {
@@ -27,6 +30,7 @@ impl fmt::Debug for LoadedOAuth {
                 "client_secret",
                 &self.client_secret.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("token_endpoint", &self.token_endpoint)
             .finish()
     }
 }
@@ -37,6 +41,7 @@ pub(crate) struct OAuthStore {
     name: String,
     binding: String,
     client_secret: Option<Arc<Zeroizing<String>>>,
+    token_endpoint: Option<String>,
 }
 
 impl fmt::Debug for OAuthStore {
@@ -50,6 +55,7 @@ impl fmt::Debug for OAuthStore {
                 "client_secret",
                 &self.client_secret.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("token_endpoint", &self.token_endpoint)
             .finish()
     }
 }
@@ -61,11 +67,17 @@ impl OAuthStore {
             name: name.to_owned(),
             binding,
             client_secret: None,
+            token_endpoint: None,
         }
     }
 
     pub(crate) fn with_client_secret(mut self, secret: Zeroizing<String>) -> Self {
         self.client_secret = (!secret.is_empty()).then(|| Arc::new(secret));
+        self
+    }
+
+    pub(crate) fn with_token_endpoint(mut self, endpoint: String) -> Self {
+        self.token_endpoint = (!endpoint.trim().is_empty()).then_some(endpoint);
         self
     }
 
@@ -98,6 +110,19 @@ impl OAuthStore {
             }
         };
 
+        let token_endpoint = match object.remove(TOKEN_ENDPOINT_FIELD) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(endpoint)) if !endpoint.trim().is_empty() => {
+                Some(endpoint)
+            }
+            Some(serde_json::Value::String(_)) => None,
+            Some(_) => {
+                return Err(auth_error(
+                    "invalid token_endpoint in stored OAuth credentials",
+                ));
+            }
+        };
+
         let credentials: StoredCredentials =
             serde_json::from_value(serde_json::Value::Object(object))
                 .map_err(|_| auth_error("invalid stored OAuth credentials"))?;
@@ -105,6 +130,7 @@ impl OAuthStore {
         Ok(Some(LoadedOAuth {
             credentials,
             client_secret,
+            token_endpoint,
         }))
     }
 }
@@ -118,15 +144,23 @@ impl CredentialStore for OAuthStore {
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
         let mut value = serde_json::to_value(&credentials).map_err(auth_error)?;
         if credentials.token_response.is_some()
-            && let Some(secret) = &self.client_secret
+            && (self.client_secret.is_some() || self.token_endpoint.is_some())
         {
             let object = value
                 .as_object_mut()
                 .ok_or_else(|| auth_error("OAuth credentials must serialize as a JSON object"))?;
-            object.insert(
-                CLIENT_SECRET_FIELD.to_owned(),
-                serde_json::Value::String(secret.as_str().to_owned()),
-            );
+            if let Some(secret) = &self.client_secret {
+                object.insert(
+                    CLIENT_SECRET_FIELD.to_owned(),
+                    serde_json::Value::String(secret.as_str().to_owned()),
+                );
+            }
+            if let Some(endpoint) = &self.token_endpoint {
+                object.insert(
+                    TOKEN_ENDPOINT_FIELD.to_owned(),
+                    serde_json::Value::String(endpoint.clone()),
+                );
+            }
         }
 
         self.vault
@@ -204,9 +238,11 @@ mod tests {
             let vault = Vault::open(&home, storage, key_file).await.unwrap();
             let binding = "conf|binding".to_owned();
             let secret = "confidential-oauth-secret-xyz";
+            let token_endpoint = "https://auth.example/token";
 
             let store = OAuthStore::new(vault.clone(), "conf", binding.clone())
-                .with_client_secret(Zeroizing::new(secret.to_owned()));
+                .with_client_secret(Zeroizing::new(secret.to_owned()))
+                .with_token_endpoint(token_endpoint.to_owned());
             assert!(!format!("{store:?}").contains(secret));
             assert!(format!("{store:?}").contains("[REDACTED]"));
 
@@ -218,6 +254,7 @@ mod tests {
                 loaded.client_secret.as_deref().map(String::as_str),
                 Some(secret)
             );
+            assert_eq!(loaded.token_endpoint.as_deref(), Some(token_endpoint));
             assert!(!format!("{loaded:?}").contains(secret));
             assert!(format!("{loaded:?}").contains("[REDACTED]"));
 
@@ -232,6 +269,7 @@ mod tests {
                 reloaded.client_secret.as_deref().map(String::as_str),
                 Some(secret)
             );
+            assert_eq!(reloaded.token_endpoint.as_deref(), Some(token_endpoint));
 
             let headers = BTreeMap::from([("X-Api-Key".to_owned(), "hdr-secret".to_owned())]);
             vault
@@ -264,35 +302,42 @@ mod tests {
         let loaded = store.load_stored().await.unwrap().unwrap();
         assert_eq!(loaded.credentials.client_id, "public-client");
         assert!(loaded.client_secret.is_none());
+        assert!(loaded.token_endpoint.is_none());
         assert_eq!(
             store.load().await.unwrap().unwrap().client_id,
             "public-client"
         );
 
-        vault
-            .write_json(
-                "legacy",
-                &binding,
-                &serde_json::json!({
-                    "client_id": "public-client",
-                    "token_response": null,
-                    "client_secret": 12345
-                }),
-            )
-            .await
-            .unwrap();
-        assert!(store.load_stored().await.is_err());
+        for malformed in [
+            serde_json::json!({
+                "client_id": "public-client",
+                "token_response": null,
+                "client_secret": 12345
+            }),
+            serde_json::json!({
+                "client_id": "public-client",
+                "token_response": null,
+                "token_endpoint": 12345
+            }),
+        ] {
+            vault
+                .write_json("legacy", &binding, &malformed)
+                .await
+                .unwrap();
+            assert!(store.load_stored().await.is_err());
+        }
     }
 
     #[tokio::test]
-    async fn omits_client_secret_when_token_response_is_absent() {
+    async fn omits_client_secret_and_token_endpoint_when_token_response_is_absent() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::open(dir.path(), Credentials::File, None)
             .await
             .unwrap();
         let binding = "cimd|binding".to_owned();
         let store = OAuthStore::new(vault, "cimd", binding)
-            .with_client_secret(Zeroizing::new("confidential-secret".to_owned()));
+            .with_client_secret(Zeroizing::new("confidential-secret".to_owned()))
+            .with_token_endpoint("https://idp.example/token".to_owned());
 
         let stripped = StoredCredentials::new(
             "https://client.example/metadata.json".to_owned(),
@@ -306,5 +351,6 @@ mod tests {
         let loaded = store.load_stored().await.unwrap().unwrap();
         assert!(loaded.credentials.token_response.is_none());
         assert!(loaded.client_secret.is_none());
+        assert!(loaded.token_endpoint.is_none());
     }
 }

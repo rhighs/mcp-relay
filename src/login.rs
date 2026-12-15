@@ -51,6 +51,7 @@ struct PendingLogin {
     oauth: OAuthState,
     staging: InMemoryCredentialStore,
     authorization_url: String,
+    token_endpoint: String,
     csrf: String,
 }
 
@@ -135,7 +136,8 @@ pub(crate) async fn login(
         .load()
         .await?
         .context("OAuth returned no credentials")?;
-    let mut destination = OAuthStore::new(vault.clone(), name, binding);
+    let mut destination =
+        OAuthStore::new(vault.clone(), name, binding).with_token_endpoint(pending.token_endpoint);
     if let Some(secret) = client_secret {
         destination = destination.with_client_secret(secret);
     }
@@ -168,22 +170,20 @@ async fn start_authorization(
         .resolve_metadata_from_challenge(challenge.as_deref())
         .await
         .context("discover OAuth metadata")?;
-    validate_oauth_endpoint(
+    let registration = if client_id.is_none() {
+        crate::upstream::RegistrationCheck::RequireValid
+    } else {
+        crate::upstream::RegistrationCheck::Skip
+    };
+    let metadata = crate::upstream::verify_oauth_metadata(
         url,
-        &resolution.metadata.authorization_endpoint,
-        "OAuth authorization endpoint",
-    )?;
-    validate_oauth_endpoint(
-        url,
-        &resolution.metadata.token_endpoint,
-        "OAuth token endpoint",
-    )?;
-    if client_id.is_none()
-        && let Some(registration_endpoint) = resolution.metadata.registration_endpoint.as_deref()
-    {
-        validate_oauth_endpoint(url, registration_endpoint, "OAuth registration endpoint")?;
-    }
-    manager.set_metadata(resolution.metadata);
+        resolution.metadata,
+        resolution.source,
+        registration,
+    )
+    .await?;
+    let token_endpoint = metadata.token_endpoint.clone();
+    manager.set_metadata(metadata);
 
     let mut request = AuthorizationRequest::new(redirect)
         .with_client_name("mcp-relay")
@@ -217,6 +217,7 @@ async fn start_authorization(
         oauth,
         staging,
         authorization_url: parsed_url.to_string(),
+        token_endpoint,
         csrf,
     })
 }

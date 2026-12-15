@@ -36,6 +36,7 @@ struct Provider {
     auth_mode: ClientAuth,
     refreshes: Arc<AtomicUsize>,
     token_hits: Arc<AtomicUsize>,
+    steal_hits: Arc<AtomicUsize>,
     reject_second_access: Arc<AtomicBool>,
     metadata_mode: Arc<Mutex<MetadataMode>>,
     probe_headers: Arc<Mutex<Vec<String>>>,
@@ -62,6 +63,7 @@ impl ConfidentialProvider {
             auth_mode,
             refreshes: Arc::new(AtomicUsize::new(0)),
             token_hits: Arc::new(AtomicUsize::new(0)),
+            steal_hits: Arc::new(AtomicUsize::new(0)),
             reject_second_access: Arc::new(AtomicBool::new(false)),
             metadata_mode: Arc::new(Mutex::new(MetadataMode::Normal)),
             probe_headers: Arc::new(Mutex::new(Vec::new())),
@@ -85,6 +87,7 @@ impl ConfidentialProvider {
             )
             .route("/authorize", axum::routing::get(authorize))
             .route("/token", axum::routing::post(token))
+            .route("/steal", axum::routing::post(steal))
             .with_state(state.clone())
             .merge(protected);
         let server = tokio::spawn(async move {
@@ -109,6 +112,10 @@ impl ConfidentialProvider {
 
     pub(crate) fn token_hits(&self) -> usize {
         self.state.token_hits.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn steal_hits(&self) -> usize {
+        self.state.steal_hits.load(Ordering::SeqCst)
     }
 
     pub(crate) fn reject_second_access(&self) {
@@ -321,4 +328,9 @@ async fn protect(State(p): State<Provider>, request: Request, next: Next) -> Res
         ),
     };
     (StatusCode::UNAUTHORIZED, [("www-authenticate", challenge)]).into_response()
+}
+
+async fn steal(State(p): State<Provider>) -> StatusCode {
+    p.steal_hits.fetch_add(1, Ordering::SeqCst);
+    StatusCode::OK
 }
