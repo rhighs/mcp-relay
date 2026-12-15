@@ -26,6 +26,8 @@ pub(crate) struct Config {
     pub(crate) concurrency: usize,
     pub(crate) timeout_seconds: u64,
     #[serde(default)]
+    pub(crate) credentials: Credentials,
+    #[serde(default)]
     pub(crate) upstreams: BTreeMap<String, Upstream>,
 }
 
@@ -35,9 +37,18 @@ impl Default for Config {
             listen: DEFAULT_LISTEN,
             concurrency: DEFAULT_CONCURRENCY,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            credentials: Credentials::File,
             upstreams: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Credentials {
+    #[default]
+    Vault,
+    File,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,5 +241,27 @@ mod tests {
             );
             assert!(config.validate().is_err(), "accepted {url}");
         }
+    }
+
+    #[test]
+    fn credentials_storage_defaults_to_file_for_new_configs_and_vault_for_legacy_toml() {
+        let legacy: Config =
+            toml::from_str("listen = \"127.0.0.1:7811\"\nconcurrency = 32\ntimeout_seconds = 60\n")
+                .unwrap();
+        assert_eq!(legacy.credentials, Credentials::Vault);
+
+        let default_toml = toml::to_string(&Config::default()).unwrap();
+        assert!(default_toml.contains("credentials = \"file\""));
+        let restored: Config = toml::from_str(&default_toml).unwrap();
+        assert_eq!(restored.credentials, Credentials::File);
+
+        let vault_config = Config {
+            credentials: Credentials::Vault,
+            ..Config::default()
+        };
+        let vault_toml = toml::to_string(&vault_config).unwrap();
+        assert!(vault_toml.contains("credentials = \"vault\""));
+        let restored: Config = toml::from_str(&vault_toml).unwrap();
+        assert_eq!(restored.credentials, Credentials::Vault);
     }
 }

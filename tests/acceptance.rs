@@ -27,6 +27,9 @@ mod legacy_surface;
 #[path = "acceptance/lifecycle.rs"]
 mod lifecycle;
 
+#[path = "acceptance/no_vault.rs"]
+mod no_vault;
+
 #[path = "acceptance/oauth.rs"]
 mod oauth;
 

@@ -140,3 +140,62 @@ async fn service_restart_does_not_require_config_in_default_home() {
         );
     }
 }
+
+#[tokio::test]
+async fn service_install_default_file_mode_works_without_a_vault_key_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let bin = env!("CARGO_BIN_EXE_mcp-relay");
+
+    let init = std::process::Command::new(bin)
+        .env_remove("MCP_RELAY_VAULT_KEY_FILE")
+        .env_remove("MCP_RELAY_VAULT")
+        .arg("--home")
+        .arg(home)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert_success(&init);
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cfg_path = home.join("config.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("7811", &port.to_string());
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+
+    let mut server = std::process::Command::new(bin)
+        .env_remove("MCP_RELAY_VAULT_KEY_FILE")
+        .env_remove("MCP_RELAY_VAULT")
+        .arg("--home")
+        .arg(home)
+        .arg("serve")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let system = FakeSystem::new();
+    let output = std::process::Command::new(bin)
+        .env_clear()
+        .env("HOME", system.home())
+        .env("PATH", system.root.path().join("bin"))
+        .env("MCP_RELAY_FAKE_LOG", system.root.path().join("calls.log"))
+        .arg("--home")
+        .arg(home)
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+
+    let _ = server.kill();
+    let _ = server.wait();
+
+    assert_success(&output);
+    let definition = std::fs::read_to_string(system.definition()).unwrap();
+    assert!(!definition.contains("--vault-key-file"));
+    assert!(definition.contains("serve"));
+}

@@ -6,9 +6,9 @@ use anyhow::{Result, bail};
 use zeroize::Zeroizing;
 
 use super::args::AuthMode;
-use crate::config::{Auth, Config, Upstream};
+use crate::config::{Auth, Config, Credentials, Upstream};
 use crate::relay::{ACCESS_BINDING, ACCESS_NAME, access_token, endpoint, read_access_token};
-use crate::vault::Vault;
+use crate::vault::{Vault, has_encrypted_entries};
 
 const ACCESS_TOKEN_BYTES: usize = 32;
 
@@ -16,8 +16,22 @@ pub(super) async fn init(
     home: &Path,
     key_file: Option<&Path>,
     listen: Option<SocketAddr>,
+    storage: Option<Credentials>,
 ) -> Result<()> {
-    let vault = Vault::open(home, key_file).await?;
+    let config_path = home.join("config.toml");
+    let existing = if tokio::fs::try_exists(&config_path).await? {
+        Some(Config::load(home).await?)
+    } else {
+        None
+    };
+
+    let effective = storage.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .map_or(Credentials::File, |config| config.credentials)
+    });
+
+    let vault = Vault::open(home, effective, key_file).await?;
 
     if read_access_token(&vault).await?.is_none() {
         let mut random = Zeroizing::new([0_u8; ACCESS_TOKEN_BYTES]);
@@ -34,18 +48,49 @@ pub(super) async fn init(
             .await?;
     }
 
-    if !tokio::fs::try_exists(home.join("config.toml")).await? {
-        let mut config = Config::default();
-        if let Some(listen) = listen {
-            config.listen = listen;
+    match existing {
+        Some(mut config) if config.credentials != effective => {
+            config.credentials = effective;
+            config.save(home).await?;
         }
-        config.save(home).await?;
+        Some(_) => {}
+        None => {
+            let mut config = Config {
+                credentials: effective,
+                ..Config::default()
+            };
+            if let Some(listen) = listen {
+                config.listen = listen;
+            }
+            config.save(home).await?;
+        }
     }
 
-    println!(
-        "Ready: {}\nCredentials are encrypted; the master key is stored separately.",
-        home.display()
-    );
+    match effective {
+        Credentials::Vault => {
+            println!(
+                "Ready: {}\nCredentials are encrypted; the master key is stored separately.",
+                home.display()
+            );
+            if tokio::fs::try_exists(home.join("credentials.json")).await? {
+                println!(
+                    "Existing plaintext credentials.json was left untouched; re-add upstream credentials with mcp-relay auth set or auth login."
+                );
+            }
+        }
+        Credentials::File => {
+            println!(
+                "Ready: {}\nCredentials are stored in plaintext JSON at {}/credentials.json (no keychain or vault).",
+                home.display(),
+                home.display()
+            );
+            if has_encrypted_entries(home)? {
+                println!(
+                    "Existing encrypted files in vault/ were left untouched; re-add upstream credentials with mcp-relay auth set or auth login."
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -95,7 +140,10 @@ pub(super) async fn remove(home: &Path, key_file: Option<&Path>, name: String) -
         bail!("unknown server {name}; run mcp-relay list to see configured servers");
     }
 
-    Vault::open(home, key_file).await?.remove(&name).await?;
+    Vault::open(home, config.credentials, key_file)
+        .await?
+        .remove(&name)
+        .await?;
     config.save(home).await?;
 
     println!("Removed {name}. Restart the relay after changes.");
@@ -115,6 +163,9 @@ pub(super) async fn list(home: &Path) -> Result<()> {
 
 pub(super) async fn client_config(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = Config::load(home).await?;
+    if config.credentials == Credentials::File && key_file.is_some() {
+        bail!("--vault-key-file cannot be used when credentials are stored in credentials.json");
+    }
     let binary = std::env::current_exe()?;
 
     let mut command = format!("{} --home {}", quote(&binary), quote(home));
@@ -132,7 +183,8 @@ pub(super) async fn client_config(home: &Path, key_file: Option<&Path>) -> Resul
 }
 
 pub(super) async fn credential_header(home: &Path, key_file: Option<&Path>) -> Result<()> {
-    let vault = Vault::open(home, key_file).await?;
+    let config = Config::load(home).await?;
+    let vault = Vault::open(home, config.credentials, key_file).await?;
     let token = access_token(&vault).await?;
 
     println!(

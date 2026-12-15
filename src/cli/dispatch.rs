@@ -7,7 +7,7 @@ use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 use super::args::{Cli, Command, ServiceCommand};
 use super::commands;
-use crate::config::Config;
+use crate::config::{Config, Credentials};
 use crate::vault::Vault;
 
 pub(crate) async fn run() -> Result<ExitCode> {
@@ -40,7 +40,12 @@ pub(crate) async fn run() -> Result<ExitCode> {
 
     let _config_lock = if matches!(
         &cli.command,
-        Command::Init { .. } | Command::Add { .. } | Command::Remove { .. }
+        Command::Init { .. }
+            | Command::Add { .. }
+            | Command::Remove { .. }
+            | Command::Service {
+                command: ServiceCommand::Install { vault: true }
+            }
     ) {
         Some(crate::storage::lock(&home.join("config.lock"), crate::storage::LOCK_WAIT).await?)
     } else {
@@ -57,7 +62,10 @@ pub(crate) async fn run() -> Result<ExitCode> {
             };
             crate::update::run(&home, version.as_deref(), mode).await
         }
-        Command::Init { listen } => commands::init(&home, key_file, listen).await,
+        Command::Init { listen, vault } => {
+            let storage = (vault || key_file.is_some()).then_some(Credentials::Vault);
+            commands::init(&home, key_file, listen, storage).await
+        }
         Command::Serve { .. } => crate::server::run(&home, key_file)
             .await
             .inspect_err(|err| {
@@ -67,7 +75,12 @@ pub(crate) async fn run() -> Result<ExitCode> {
             }),
         Command::Keygen { out } => crate::vault::keygen(&out).await,
         Command::Service { command } => match command {
-            ServiceCommand::Install => crate::service::install(&home, key_file).await,
+            ServiceCommand::Install { vault } => {
+                if vault {
+                    commands::init(&home, key_file, None, Some(Credentials::Vault)).await?;
+                }
+                crate::service::install(&home, key_file).await
+            }
             ServiceCommand::Restart => crate::service::restart(&home).await,
             ServiceCommand::Uninstall => crate::service::uninstall().await,
         },
@@ -83,7 +96,7 @@ pub(crate) async fn run() -> Result<ExitCode> {
         Command::Auth { command } => crate::credentials::run(&home, key_file, command).await,
         command @ (Command::Doctor | Command::Status) => {
             let config = Config::load(&home).await?;
-            let vault = Vault::open(&home, key_file).await?;
+            let vault = Vault::open(&home, config.credentials, key_file).await?;
             crate::relay::health(&config, &vault).await?;
             println!("Relay healthy: {}", crate::relay::endpoint(&config));
             if matches!(command, Command::Doctor) {

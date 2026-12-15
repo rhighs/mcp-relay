@@ -1,0 +1,246 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+pub(crate) const CREDENTIALS_FILE: &str = "credentials.json";
+
+const CREDENTIALS_LOCK: &str = "credentials.lock";
+
+const LOCKS_DIR: &str = "locks";
+
+#[derive(Debug, Clone)]
+pub(super) struct PlaintextStore {
+    home: PathBuf,
+}
+
+impl PlaintextStore {
+    pub(super) fn new(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+        }
+    }
+
+    pub(super) async fn lock(&self, name: &str, wait: Duration) -> Result<std::fs::File> {
+        crate::config::valid_name(name)?;
+
+        crate::storage::lock(
+            &self.home.join(LOCKS_DIR).join(format!("{name}.lock")),
+            wait,
+        )
+        .await
+    }
+
+    pub(super) async fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        crate::config::valid_name(name)?;
+
+        let entries = self.load_entries().await?;
+        let Some(value) = entries.get(name) else {
+            return Ok(None);
+        };
+
+        match value {
+            Value::String(text) => Ok(Some(Zeroizing::new(text.as_bytes().to_vec()))),
+            Value::Object(_) => Ok(Some(Zeroizing::new(serde_json::to_vec(value)?))),
+            _ => bail!("invalid credential entry for {name} in {CREDENTIALS_FILE}"),
+        }
+    }
+
+    pub(super) async fn write_string(&self, name: &str, plaintext: &[u8]) -> Result<()> {
+        crate::config::valid_name(name)?;
+
+        let text = std::str::from_utf8(plaintext).context("credential must be valid UTF-8")?;
+        self.update_entry(name, Some(Value::String(text.to_owned())))
+            .await
+    }
+
+    pub(super) async fn write_json(&self, name: &str, value: &Value) -> Result<()> {
+        crate::config::valid_name(name)?;
+
+        if !value.is_object() {
+            bail!("structured credential for {name} must be a JSON object");
+        }
+
+        self.update_entry(name, Some(value.clone())).await
+    }
+
+    pub(super) async fn remove(&self, name: &str) -> Result<()> {
+        crate::config::valid_name(name)?;
+
+        self.update_entry(name, None).await
+    }
+
+    fn path(&self) -> PathBuf {
+        self.home.join(CREDENTIALS_FILE)
+    }
+
+    async fn load_entries(&self) -> Result<BTreeMap<String, Value>> {
+        let path = self.path();
+        if !tokio::fs::try_exists(&path).await? {
+            return Ok(BTreeMap::new());
+        }
+
+        let bytes = Zeroizing::new(crate::storage::read_private(&path).await?);
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {CREDENTIALS_FILE}"))
+    }
+
+    async fn update_entry(&self, name: &str, value: Option<Value>) -> Result<()> {
+        let _guard =
+            crate::storage::lock(&self.home.join(CREDENTIALS_LOCK), crate::storage::LOCK_WAIT)
+                .await?;
+
+        let mut entries = self.load_entries().await?;
+        match value {
+            Some(value) => {
+                entries.insert(name.to_owned(), value);
+            }
+            None => {
+                if entries.remove(name).is_none() {
+                    return Ok(());
+                }
+            }
+        }
+
+        let mut serialized = Zeroizing::new(serde_json::to_vec_pretty(&entries)?);
+        serialized.push(b'\n');
+        crate::storage::write_private(&self.path(), &serialized).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stores_strings_and_json_objects_in_owner_only_credentials_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PlaintextStore::new(directory.path());
+
+        assert!(store.read("endurance").await.unwrap().is_none());
+
+        store
+            .write_string("endurance", b"bearer-token-123")
+            .await
+            .unwrap();
+        store
+            .write_string("json-like-bearer", b"{\"raw\":true}")
+            .await
+            .unwrap();
+        store
+            .write_json(
+                "stdio-server",
+                &serde_json::json!({"API_KEY": "secret-env"}),
+            )
+            .await
+            .unwrap();
+
+        assert!(!directory.path().join("vault").exists());
+        let file = directory.path().join(CREDENTIALS_FILE);
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(parsed["endurance"], "bearer-token-123");
+        assert_eq!(parsed["json-like-bearer"], "{\"raw\":true}");
+        assert_eq!(parsed["stdio-server"]["API_KEY"], "secret-env");
+
+        assert_eq!(
+            store.read("endurance").await.unwrap().unwrap().as_slice(),
+            b"bearer-token-123"
+        );
+        assert_eq!(
+            store
+                .read("json-like-bearer")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"{\"raw\":true}"
+        );
+        let stdio: BTreeMap<String, String> = serde_json::from_slice(
+            store
+                .read("stdio-server")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(stdio.get("API_KEY").map(String::as_str), Some("secret-env"));
+
+        store.remove("endurance").await.unwrap();
+        store.remove("endurance").await.unwrap();
+        assert!(store.read("endurance").await.unwrap().is_none());
+        assert!(store.read("stdio-server").await.unwrap().is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(store.read("stdio-server").await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_writes_preserve_all_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PlaintextStore::new(directory.path());
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..12 {
+            let store = store.clone();
+            tasks.spawn(async move {
+                let name = format!("server-{index}");
+                let secret = format!("token-{index}");
+                store.write_string(&name, secret.as_bytes()).await.unwrap();
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        for index in 0..12 {
+            let name = format!("server-{index}");
+            let expected = format!("token-{index}");
+            assert_eq!(
+                store.read(&name).await.unwrap().unwrap().as_slice(),
+                expected.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn per_server_lock_does_not_deadlock_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PlaintextStore::new(directory.path());
+
+        let _guard = store
+            .lock("vercel", crate::storage::LOCK_WAIT)
+            .await
+            .unwrap();
+        store
+            .write_json("vercel", &serde_json::json!({"access_token": "tok"}))
+            .await
+            .unwrap();
+        assert!(store.read("vercel").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_json_entry_types() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PlaintextStore::new(directory.path());
+        crate::storage::write_private(&directory.path().join(CREDENTIALS_FILE), b"{\"bad\": 42}\n")
+            .await
+            .unwrap();
+
+        assert!(store.read("bad").await.is_err());
+        assert!(
+            store
+                .write_json("bad", &serde_json::json!("not-an-object"))
+                .await
+                .is_err()
+        );
+    }
+}

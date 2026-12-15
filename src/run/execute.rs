@@ -119,7 +119,9 @@ async fn invoke(
     format: Format,
     timeout: Option<Duration>,
 ) -> Result<Exit, Failure> {
-    let vault = Vault::open(home, key_file).await.map_err(internal)?;
+    let vault = Vault::open(home, config.credentials, key_file)
+        .await
+        .map_err(internal)?;
     let Some(token) = crate::relay::read_access_token(&vault)
         .await
         .map_err(internal)?

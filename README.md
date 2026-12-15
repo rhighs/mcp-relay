@@ -2,7 +2,7 @@
 
 A local MCP server aggregator for macOS, Linux, and Windows. Log in to your MCP servers once, and
 let every coding agent, SDK, and shell script on your machine reach them through one loopback
-endpoint backed by an encrypted credential vault.
+endpoint.
 
 ## Install
 
@@ -18,16 +18,27 @@ irm https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.ps1 | iex
 
 The installer downloads the release binary for your platform, verifies its SHA-256 checksum, and
 installs it to `~/.local/bin` (`%LOCALAPPDATA%\Programs\mcp-relay` on Windows, added to your user
-`PATH`). On macOS and Windows it also creates the vault and starts the background service. Update
-with `mcp-relay update`.
+`PATH`). By default it initializes credential storage as an owner-only JSON file
+(`~/.config/mcp-relay/credentials.json`, mode `0600`) with no OS keychain prompts and starts the
+background service. Update with `mcp-relay update`.
+
+To use the encrypted vault backed by macOS Keychain, Windows Credential Manager, or a Linux key
+file instead, pass `--vault` (or set `MCP_RELAY_VAULT=1`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rhighs/mcp-relay/main/install.sh | sh -s -- --vault
+```
+
+You can also opt into the encrypted vault with `mcp-relay init --vault` or
+`mcp-relay service install --vault`.
 
 > [!NOTE]
-> Linux keeps the vault key in a separate file. Create it before setup:
+> With `--vault` on Linux, keep the vault key in a separate file before setup:
 >
 > ```sh
 > mcp-relay keygen --out ~/.config/mcp-relay.key
 > export MCP_RELAY_VAULT_KEY_FILE=~/.config/mcp-relay.key
-> mcp-relay init && mcp-relay service install
+> mcp-relay init --vault && mcp-relay service install
 > ```
 
 <details>
@@ -36,6 +47,7 @@ with `mcp-relay update`.
 | Variable | Effect |
 | --- | --- |
 | `MCP_RELAY_NO_PROMPT=1` | install the binary only, skip setup |
+| `MCP_RELAY_VAULT=1` | encrypt credentials in a vault backed by the OS keychain or key file |
 | `MCP_RELAY_VERSION=v0.3.0` | install a specific release |
 | `MCP_RELAY_INSTALL_DIR=DIR` | install somewhere other than the default directory |
 | `MCP_RELAY_NO_MODIFY_PATH=1` | Windows only: leave the user `PATH` unchanged |
@@ -167,9 +179,11 @@ Each failure has its own exit code, so scripts can react without parsing output 
 
 - **Loopback only.** The relay listens on `127.0.0.1:7811`, requires its bearer token, and rejects
   browser requests.
-- **Encrypted vault.** Credentials are stored with XChaCha20-Poly1305 under `~/.config/mcp-relay`
-  (`%LOCALAPPDATA%\mcp-relay` on Windows). On macOS the key lives in the Keychain, on Windows in
-  Credential Manager; on Linux and in containers it is a separate key file.
+- **Credential storage.** By default (`credentials = "file"` in `config.toml`), credentials live in
+  an owner-only JSON file at `~/.config/mcp-relay/credentials.json` (`%LOCALAPPDATA%\mcp-relay` on
+  Windows, mode `0600`), with no keychain prompts. With `--vault` (`credentials = "vault"`),
+  credentials are encrypted with XChaCha20-Poly1305 using macOS Keychain, Windows Credential
+  Manager, or a separate key file on Linux and containers.
 - **Nothing forwarded.** Your clients' credentials never reach upstream servers, and local servers
   only see `PATH`, `HOME`, `TMPDIR`, `LANG`, and their own secrets. On Windows they see `PATH`,
   `PATHEXT`, `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`,

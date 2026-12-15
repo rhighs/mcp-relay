@@ -154,3 +154,55 @@ fn installer_removes_its_temp_directory_before_handing_over_to_service_install()
         "the download directory must not outlive the installer"
     );
 }
+
+#[test]
+fn installer_defaults_to_file_mode_and_supports_vault_flag_and_env() {
+    for (mode, expected_log) in [
+        ("default", "init\nservice install\n"),
+        ("flag", "init --vault\nservice install\n"),
+        ("env", "init --vault\nservice install\n"),
+    ] {
+        let root = fixture();
+        let log = root.path().join("setup.log");
+
+        let binary = b"#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MCP_RELAY_TEST_LOG\"\n";
+        std::fs::write(root.path().join("release").join(asset()), binary).unwrap();
+        let checksum = format!("{:x}", Sha256::digest(binary));
+        std::fs::write(
+            root.path().join("release/checksums.txt"),
+            format!("{checksum}  {}\n", asset()),
+        )
+        .unwrap();
+
+        let mut cmd = command(root.path());
+        cmd.env_remove("MCP_RELAY_NO_PROMPT")
+            .env_remove("MCP_RELAY_VAULT")
+            .env("MCP_RELAY_TEST_LOG", &log);
+        if mode == "default" {
+            cmd.env_remove("MCP_RELAY_VAULT_KEY_FILE");
+        } else {
+            cmd.env("MCP_RELAY_VAULT_KEY_FILE", root.path().join("key"));
+            if mode == "flag" {
+                cmd.arg("--vault");
+            } else {
+                cmd.env("MCP_RELAY_VAULT", "1");
+            }
+        }
+
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "installer ({mode}) failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), expected_log);
+    }
+}
+
+#[test]
+fn installer_rejects_unknown_flags() {
+    let root = fixture();
+    let output = command(root.path()).arg("--unknown").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Unknown option"));
+}

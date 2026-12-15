@@ -33,11 +33,13 @@ pub(super) enum Command {
         version: Option<String>,
     },
     #[command(
-        about = "Create configuration and an encrypted vault without replacing existing state"
+        about = "Create configuration and credential storage without replacing existing state"
     )]
     Init {
         #[arg(long)]
         listen: Option<SocketAddr>,
+        #[arg(long, env = "MCP_RELAY_VAULT")]
+        vault: bool,
     },
     #[command(about = "Run the daemon in the foreground, container, or OS service")]
     Serve {
@@ -64,7 +66,7 @@ pub(super) enum Command {
     Doctor,
     #[command(about = "Check the running daemon")]
     Status,
-    #[command(about = "Manage encrypted upstream credentials")]
+    #[command(about = "Manage stored upstream credentials")]
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
@@ -100,7 +102,10 @@ pub(super) enum AuthMode {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ServiceCommand {
-    Install,
+    Install {
+        #[arg(long, env = "MCP_RELAY_VAULT")]
+        vault: bool,
+    },
     Restart,
     Uninstall,
 }

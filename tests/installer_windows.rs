@@ -198,6 +198,29 @@ async fn installer_runs_init_and_service_install_when_prompting() {
 }
 
 #[tokio::test]
+async fn installer_passes_vault_flag_when_env_is_set() {
+    let fixture = Fixture::new().await;
+    let binary = std::fs::read(fixture_exe()).unwrap();
+    fixture.release(&binary, &manifest(&binary));
+
+    let log = fixture.root.path().join("setup.log");
+    let output = fixture
+        .command()
+        .env_remove("MCP_RELAY_NO_PROMPT")
+        .env("MCP_RELAY_VAULT", "1")
+        .env("MCP_RELAY_TEST_LOG", &log)
+        .output()
+        .await
+        .unwrap();
+
+    assert_success(&output);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "init --vault\nservice install\n"
+    );
+}
+
+#[tokio::test]
 async fn installer_handles_unset_localappdata() {
     let fixture = Fixture::new().await;
     fixture.release(b"new binary", &manifest(b"new binary"));

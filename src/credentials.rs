@@ -6,7 +6,7 @@ use clap::Subcommand;
 use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
-use crate::config::{Auth, Config, Upstream};
+use crate::config::{Auth, Config, Credentials, Upstream};
 use crate::vault::Vault;
 
 const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -61,7 +61,8 @@ enum SecretSource {
 }
 
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthCommand) -> Result<()> {
-    let vault = Vault::open(home, key_file).await?;
+    let config = Config::load(home).await?;
+    let vault = Vault::open(home, config.credentials, key_file).await?;
 
     let _guard = match &command {
         AuthCommand::Login { .. } => None,
@@ -77,7 +78,7 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
             scope,
         } => crate::login::login(home, vault, &name, client_id, scope).await,
         AuthCommand::Logout { name } => {
-            if !Config::load(home).await?.upstreams.contains_key(&name) {
+            if !config.upstreams.contains_key(&name) {
                 bail!("unknown server {name}; run mcp-relay list to see configured servers");
             }
             vault.remove(&name).await?;
@@ -90,19 +91,18 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
             } else {
                 SecretSource::Prompt
             };
-            set(home, &vault, name, env, source).await
+            set(&config, &vault, name, env, source).await
         }
     }
 }
 
 async fn set(
-    home: &Path,
+    config: &Config,
     vault: &Vault,
     name: String,
     env: Option<String>,
     source: SecretSource,
 ) -> Result<()> {
-    let config = Config::load(home).await?;
     let upstream = config.upstreams.get(&name).with_context(|| {
         format!("unknown server {name}; run mcp-relay list to see configured servers")
     })?;
@@ -134,13 +134,16 @@ async fn set(
             None => BTreeMap::new(),
         };
         variables.insert(key, secret.to_string());
-        let bytes = Zeroizing::new(serde_json::to_vec(&variables)?);
-        vault.write(&name, &binding, &bytes).await?;
+        let value = serde_json::to_value(&variables)?;
+        vault.write_json(&name, &binding, &value).await?;
     } else {
         vault.write(&name, &binding, secret.as_bytes()).await?;
     }
 
-    println!("Credential encrypted. Restart the relay.");
+    match vault.storage() {
+        Credentials::Vault => println!("Credential encrypted. Restart the relay."),
+        Credentials::File => println!("Credential saved to credentials.json. Restart the relay."),
+    }
     Ok(())
 }
 

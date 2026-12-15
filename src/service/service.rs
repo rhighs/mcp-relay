@@ -16,7 +16,7 @@ const HEALTH_FAILURE: &str = "service installed but not healthy; inspect service
 
 pub(crate) async fn install(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = crate::config::Config::load(home).await?;
-    let vault = crate::vault::Vault::open(home, key_file).await?;
+    let vault = crate::vault::Vault::open(home, config.credentials, key_file).await?;
     crate::relay::access_token(&vault).await?;
 
     let binary = service_binary()?;

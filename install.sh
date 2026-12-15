@@ -6,6 +6,29 @@ VERSION="${MCP_RELAY_VERSION:-latest}"
 INSTALL_DIR="${MCP_RELAY_INSTALL_DIR:-${HOME}/.local/bin}"
 RELEASE_BASE_URL="${MCP_RELAY_RELEASE_BASE_URL:-}"
 NO_PROMPT="${MCP_RELAY_NO_PROMPT:-}"
+USE_VAULT="${MCP_RELAY_VAULT:-}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --vault)
+      USE_VAULT="1"
+      ;;
+    *)
+      echo "Unknown option: $1. Usage: install.sh [--vault]" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+case "${USE_VAULT}" in
+  1|[Tt][Rr][Uu][Ee])
+    vault_enabled="1"
+    ;;
+  *)
+    vault_enabled="0"
+    ;;
+esac
 
 if [ -n "${RELEASE_BASE_URL}" ]; then
   BASE_URL="${RELEASE_BASE_URL%/}"
@@ -94,11 +117,13 @@ esac
 
 case "${NO_PROMPT}" in
   1|[Tt][Rr][Uu][Ee])
-    if [ "${os_name}" != "Darwin" ] && [ -z "${MCP_RELAY_VAULT_KEY_FILE:-}" ]; then
+    if [ "${vault_enabled}" = "1" ] && [ "${os_name}" != "Darwin" ] && [ -z "${MCP_RELAY_VAULT_KEY_FILE:-}" ]; then
       echo "Skipping setup (MCP_RELAY_NO_PROMPT=${NO_PROMPT}). Linux keeps the vault key in a separate file. Finish setup with:"
       echo "  mcp-relay keygen --out ~/.config/mcp-relay.key"
       echo "  export MCP_RELAY_VAULT_KEY_FILE=~/.config/mcp-relay.key"
-      echo "  mcp-relay init && mcp-relay service install"
+      echo "  mcp-relay init --vault && mcp-relay service install"
+    elif [ "${vault_enabled}" = "1" ]; then
+      echo "Skipping setup (MCP_RELAY_NO_PROMPT=${NO_PROMPT}); run: mcp-relay init --vault && mcp-relay service install"
     else
       echo "Skipping setup (MCP_RELAY_NO_PROMPT=${NO_PROMPT}); run: mcp-relay init && mcp-relay service install"
     fi
@@ -106,15 +131,19 @@ case "${NO_PROMPT}" in
     ;;
 esac
 
-if [ "${os_name}" != "Darwin" ] && [ -z "${MCP_RELAY_VAULT_KEY_FILE:-}" ]; then
+if [ "${vault_enabled}" = "1" ] && [ "${os_name}" != "Darwin" ] && [ -z "${MCP_RELAY_VAULT_KEY_FILE:-}" ]; then
   echo "Linux keeps the vault key in a separate file. Finish setup with:"
   echo "  mcp-relay keygen --out ~/.config/mcp-relay.key"
   echo "  export MCP_RELAY_VAULT_KEY_FILE=~/.config/mcp-relay.key"
-  echo "  mcp-relay init && mcp-relay service install"
+  echo "  mcp-relay init --vault && mcp-relay service install"
   exit 0
 fi
 
-"${INSTALL_DIR}/mcp-relay" init
+if [ "${vault_enabled}" = "1" ]; then
+  "${INSTALL_DIR}/mcp-relay" init --vault
+else
+  "${INSTALL_DIR}/mcp-relay" init
+fi
 rm -rf "${tmp}"
 trap - EXIT
 exec "${INSTALL_DIR}/mcp-relay" service install

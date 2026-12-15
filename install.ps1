@@ -109,11 +109,20 @@
             $env:Path = "$dir;$env:Path"
         }
 
+        $useVault = $env:MCP_RELAY_VAULT -eq '1' -or $env:MCP_RELAY_VAULT -eq 'true'
         if ($env:MCP_RELAY_NO_PROMPT -eq '1' -or $env:MCP_RELAY_NO_PROMPT -eq 'true') {
-            Write-Host "Skipping setup (MCP_RELAY_NO_PROMPT=$env:MCP_RELAY_NO_PROMPT); run: mcp-relay init; mcp-relay service install"
+            if ($useVault) {
+                Write-Host "Skipping setup (MCP_RELAY_NO_PROMPT=$env:MCP_RELAY_NO_PROMPT); run: mcp-relay init --vault; mcp-relay service install"
+            } else {
+                Write-Host "Skipping setup (MCP_RELAY_NO_PROMPT=$env:MCP_RELAY_NO_PROMPT); run: mcp-relay init; mcp-relay service install"
+            }
             return
         }
-        & $exe init
+        if ($useVault) {
+            & $exe init --vault
+        } else {
+            & $exe init
+        }
         if ($LASTEXITCODE -ne 0) { throw "mcp-relay init failed with exit code $LASTEXITCODE" }
         & $exe service install
         if ($LASTEXITCODE -ne 0) { throw "mcp-relay service install failed with exit code $LASTEXITCODE" }

@@ -3,7 +3,6 @@ use std::time::Duration;
 use rmcp::transport::auth::{
     AuthError, CredentialRefreshGuard, CredentialStore, StoredCredentials,
 };
-use zeroize::Zeroizing;
 
 use crate::vault::Vault;
 
@@ -44,10 +43,10 @@ impl CredentialStore for OAuthStore {
     }
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
-        let bytes = Zeroizing::new(serde_json::to_vec(&credentials).map_err(auth_error)?);
+        let value = serde_json::to_value(&credentials).map_err(auth_error)?;
 
         self.vault
-            .write(&self.name, &self.binding, &bytes)
+            .write_json(&self.name, &self.binding, &value)
             .await
             .map_err(auth_error)
     }

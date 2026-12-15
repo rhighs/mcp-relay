@@ -27,7 +27,7 @@ const BIND_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>) -> Result<()> {
     let config = Config::load(home).await?;
-    let vault = crate::vault::Vault::open(home, key_file).await?;
+    let vault = crate::vault::Vault::open(home, config.credentials, key_file).await?;
     let token_bytes = crate::relay::access_token(&vault).await?;
     let token = Arc::<str>::from(std::str::from_utf8(&token_bytes)?);
     drop(token_bytes);

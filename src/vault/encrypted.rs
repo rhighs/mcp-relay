@@ -26,28 +26,28 @@ const KEYSTORE_FAILURE: &str = "cannot access macOS Keychain; unlock it and retr
 const KEYSTORE_FAILURE: &str = "cannot access Windows Credential Manager; unlock it and retry";
 
 #[derive(Clone)]
-pub(crate) struct Vault {
+pub(super) struct EncryptedVault {
     directory: PathBuf,
     key: Arc<Zeroizing<[u8; KEY_LENGTH]>>,
 }
 
-impl fmt::Debug for Vault {
+impl fmt::Debug for EncryptedVault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Vault")
+            .debug_struct("EncryptedVault")
             .field("directory", &self.directory)
             .finish_non_exhaustive()
     }
 }
 
-impl Vault {
-    pub(crate) async fn lock(&self, name: &str, wait: Duration) -> Result<std::fs::File> {
+impl EncryptedVault {
+    pub(super) async fn lock(&self, name: &str, wait: Duration) -> Result<std::fs::File> {
         crate::config::valid_name(name)?;
 
         crate::storage::lock(&self.directory.join(format!("{name}.lock")), wait).await
     }
 
-    pub(crate) async fn open(home: &Path, key_file: Option<&Path>) -> Result<Self> {
+    pub(super) async fn open(home: &Path, key_file: Option<&Path>) -> Result<Self> {
         let key = match key_file {
             Some(path) => {
                 let bytes = Zeroizing::new(crate::storage::read_private(path).await?);
@@ -71,7 +71,7 @@ impl Vault {
         })
     }
 
-    pub(crate) async fn read(
+    pub(super) async fn read(
         &self,
         name: &str,
         binding: &str,
@@ -87,14 +87,14 @@ impl Vault {
         Ok(Some(Zeroizing::new(self.decrypt(&bytes, binding)?)))
     }
 
-    pub(crate) async fn write(&self, name: &str, binding: &str, plaintext: &[u8]) -> Result<()> {
+    pub(super) async fn write(&self, name: &str, binding: &str, plaintext: &[u8]) -> Result<()> {
         crate::config::valid_name(name)?;
 
         let encrypted = self.encrypt(plaintext, binding)?;
         crate::storage::write_private(&self.directory.join(format!("{name}.enc")), &encrypted).await
     }
 
-    pub(crate) async fn remove(&self, name: &str) -> Result<()> {
+    pub(super) async fn remove(&self, name: &str) -> Result<()> {
         crate::config::valid_name(name)?;
 
         match tokio::fs::remove_file(self.directory.join(format!("{name}.enc"))).await {
@@ -161,6 +161,27 @@ pub(crate) async fn keygen(path: &Path) -> Result<()> {
     crate::storage::write_private(path, key.as_ref()).await
 }
 
+pub(crate) fn has_encrypted_entries(home: &Path) -> Result<bool> {
+    let directory = home.join("vault");
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+
+    for entry in entries {
+        if entry?
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == "enc")
+        {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
 #[cfg(any(target_os = "macos", windows))]
 fn platform_key(account: &str, directory: &Path) -> Result<[u8; KEY_LENGTH]> {
     let entry = keyring::Entry::new("to.superaligned.mcp-relay.vault", account)?;
@@ -214,28 +235,13 @@ fn platform_key(_account: &str, _directory: &Path) -> Result<[u8; KEY_LENGTH]> {
     )
 }
 
-const _: fn() = || {
-    fn assert_send_sync<T: Send + Sync>() {}
-
-    fn assert_future_send<F: std::future::Future + Send>(_: F) {}
-
-    assert_send_sync::<Vault>();
-    let _ = |home: &Path, key_file: Option<&Path>| assert_future_send(Vault::open(home, key_file));
-    let _ = |vault: &Vault, name: &str, binding: &str, data: &[u8]| {
-        assert_future_send(vault.lock(name, Duration::ZERO));
-        assert_future_send(vault.read(name, binding));
-        assert_future_send(vault.write(name, binding, data));
-        assert_future_send(vault.remove(name));
-    };
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::{any, proptest};
 
-    fn vault(key: u8) -> Vault {
-        Vault {
+    fn vault(key: u8) -> EncryptedVault {
+        EncryptedVault {
             directory: PathBuf::new(),
             key: Arc::new(Zeroizing::new([key; KEY_LENGTH])),
         }
@@ -282,7 +288,7 @@ mod tests {
         let key_path = directory.path().join("key");
         keygen(&key_path).await.unwrap();
 
-        let vault = Vault::open(directory.path(), Some(&key_path))
+        let vault = EncryptedVault::open(directory.path(), Some(&key_path))
             .await
             .unwrap();
         vault
@@ -300,7 +306,7 @@ mod tests {
         );
         drop(vault);
 
-        let reopened = Vault::open(directory.path(), Some(&key_path))
+        let reopened = EncryptedVault::open(directory.path(), Some(&key_path))
             .await
             .unwrap();
         assert_eq!(
