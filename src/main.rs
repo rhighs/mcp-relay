@@ -11,6 +11,7 @@ mod relay;
 mod run;
 mod server;
 mod service;
+mod stdio;
 mod storage;
 mod update;
 mod upstream;

@@ -103,6 +103,13 @@ pub(super) enum Command {
         about = "Invoke MCP tools, prompts and resources through the running relay; does not start a server"
     )]
     Run(RunArgs),
+    #[command(
+        about = "Bridge MCP over stdio to the running local relay without embedded credentials"
+    )]
+    Stdio {
+        #[arg(long)]
+        server: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -122,6 +129,7 @@ pub(super) enum DisclosureMode {
 pub(super) enum ClientFormat {
     Codex,
     Claude,
+    ClaudeDesktop,
     Agy,
     Opencode,
 }

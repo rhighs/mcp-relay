@@ -139,6 +139,7 @@ pub(crate) async fn run() -> Result<ExitCode> {
         },
         Command::ClientConfig { client } => commands::client_config(&home, key_file, client).await,
         Command::CredentialHeader => commands::credential_header(&home, key_file).await,
+        Command::Stdio { server } => crate::stdio::run(&home, key_file, server).await,
     };
 
     outcome.map(|()| ExitCode::SUCCESS)

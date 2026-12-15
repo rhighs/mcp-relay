@@ -31,7 +31,7 @@ impl Progress {
         }
     }
 
-    pub(super) fn dispatch(&self, params: ProgressNotificationParam) {
+    pub(crate) fn dispatch(&self, params: ProgressNotificationParam) {
         let sender = self.senders().get(&params.progress_token).cloned();
         if let Some(sender) = sender {
             let _ = sender.try_send(params);
