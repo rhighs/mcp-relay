@@ -1,4 +1,5 @@
 mod http;
+mod profile;
 mod progressive;
 mod set;
 
@@ -47,6 +48,8 @@ pub(crate) struct Config {
     pub(crate) progressive: ProgressiveConfig,
     #[serde(default)]
     pub(crate) upstreams: BTreeMap<String, Upstream>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) profiles: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             disclosure: Disclosure::Flat,
             progressive: ProgressiveConfig::default(),
             upstreams: BTreeMap::new(),
+            profiles: BTreeMap::new(),
         }
     }
 }
@@ -210,6 +214,7 @@ impl Config {
         }
 
         self.progressive.validate(&self.upstreams)?;
+        profile::validate(&self.profiles, &self.upstreams)?;
 
         Ok(())
     }
