@@ -27,13 +27,6 @@ pub(super) struct Snapshot {
     pub(super) timeout: Duration,
     pub(super) disclosure: Disclosure,
     pub(super) progressive: ProgressiveConfig,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "profile filtering is wired into routing by mcp-relay#3"
-        )
-    )]
     pub(super) profiles: BTreeMap<String, Vec<String>>,
 }
 
