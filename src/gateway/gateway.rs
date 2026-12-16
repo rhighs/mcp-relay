@@ -55,6 +55,16 @@ impl Gateway {
         self.state.snapshot().disclosure
     }
 
+    #[cfg(test)]
+    pub(crate) fn connection_count(&self) -> usize {
+        self.state.snapshot().connections.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filter(&self, segment: &str) -> anyhow::Result<super::profile::Filter> {
+        super::profile::Selection::parse(Some(segment))?.resolve(&self.state.snapshot().profiles)
+    }
+
     pub(super) async fn admit<T>(
         permits: &Semaphore,
         context: &RequestContext<RoleServer>,

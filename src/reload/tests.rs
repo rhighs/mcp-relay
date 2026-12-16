@@ -373,3 +373,43 @@ async fn unreadable_plaintext_credentials_fail_closed_without_churn_and_recover(
 
     gateway.close().await;
 }
+
+#[tokio::test]
+async fn profile_only_edit_swaps_filter_without_evicting_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.upstreams.insert(
+        "alpha".into(),
+        http_upstream("https://alpha.test/mcp", Auth::Bearer),
+    );
+    config.upstreams.insert(
+        "beta".into(),
+        http_upstream("https://beta.test/mcp", Auth::Bearer),
+    );
+    config.profiles.insert("sre".into(), vec!["alpha".into()]);
+    config.save(dir.path()).await.unwrap();
+
+    let (_, gateway, reloader) = setup(dir.path(), None, None).await;
+    let alpha = gateway.connection("alpha").unwrap();
+    let beta = gateway.connection("beta").unwrap();
+    let before = gateway.filter("sre").unwrap();
+    assert!(before.allows_server("alpha"));
+    assert!(!before.allows_server("beta"));
+
+    config.profiles.insert("sre".into(), vec!["beta".into()]);
+    config.save(dir.path()).await.unwrap();
+    reloader.sync().await;
+
+    assert_eq!(gateway.connection_count(), 2);
+    assert!(gateway.connection("alpha").unwrap().same_instance(&alpha));
+    assert!(gateway.connection("beta").unwrap().same_instance(&beta));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!alpha.is_closed());
+    assert!(!beta.is_closed());
+    let after = gateway.filter("sre").unwrap();
+    assert!(after.allows_server("beta"));
+    assert!(after.allows_tool("beta", "anything"));
+    assert!(!after.allows_server("alpha"));
+    assert!(!after.allows_tool("alpha", "anything"));
+    gateway.close().await;
+}
