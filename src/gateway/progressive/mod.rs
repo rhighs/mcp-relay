@@ -9,6 +9,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResponse, Tool};
 
 use super::aggregate::{self, Item, Target, Targets};
 use super::failure::Relay;
+use super::profile::Filter;
 use super::state::Snapshot;
 use super::surface::Surface;
 use crate::config::{DESCRIBE_TOOL, Disclosure, LIST_SERVERS_TOOL, ProgressiveConfig};
@@ -117,7 +118,10 @@ pub(super) fn instructions(config: &ProgressiveConfig) -> String {
 }
 
 #[derive(Debug)]
-pub(super) struct Discovery(DiscoveryKind);
+pub(super) struct Discovery {
+    kind: DiscoveryKind,
+    filter: Filter,
+}
 
 #[derive(Debug)]
 enum DiscoveryKind {
@@ -125,6 +129,7 @@ enum DiscoveryKind {
     Search {
         args: ops::SearchArgs,
         targets: Targets,
+        connections: Connections,
     },
     Describe {
         server: String,
@@ -133,7 +138,7 @@ enum DiscoveryKind {
     },
 }
 
-pub(super) fn list_targets(snapshot: &Snapshot) -> Vec<Target> {
+pub(super) fn list_targets(snapshot: &Snapshot, connections: &Connections) -> Vec<Target> {
     let pinned_servers: BTreeSet<&str> = snapshot
         .progressive
         .pinned_tools
@@ -141,8 +146,7 @@ pub(super) fn list_targets(snapshot: &Snapshot) -> Vec<Target> {
         .filter_map(|entry| split_name(entry).ok().map(|(server, _)| server))
         .collect();
 
-    snapshot
-        .connections
+    connections
         .iter()
         .filter(|(name, connection)| {
             connection
@@ -158,6 +162,7 @@ pub(super) fn list_targets(snapshot: &Snapshot) -> Vec<Target> {
 pub(super) async fn list_tools(
     snapshot: &Snapshot,
     entries: Vec<Target>,
+    filter: &Filter,
     vault: &Vault,
     surface: Surface,
 ) -> Result<Vec<Tool>, ErrorData> {
@@ -172,8 +177,14 @@ pub(super) async fn list_tools(
         .iter()
         .map(String::as_str)
         .collect();
-    let collected =
-        aggregate::collect::<Tool>(Targets::All(entries), vault, snapshot.timeout, surface).await?;
+    let collected = aggregate::collect::<Tool>(
+        Targets::All(entries),
+        filter,
+        vault,
+        snapshot.timeout,
+        surface,
+    )
+    .await?;
     for (server, batch) in collected.batches {
         let is_flat = snapshot.connections.get(&server).is_some_and(|c| {
             c.config().effective_disclosure(snapshot.disclosure) == Disclosure::Flat
@@ -194,34 +205,39 @@ pub(super) async fn list_tools(
 pub(super) fn prepare_discovery(
     meta: MetaTool,
     request: &CallToolRequestParams,
-    connections: &Connections,
+    connections: Connections,
+    filter: Filter,
 ) -> Result<Discovery, ErrorData> {
     let args = request.arguments.as_ref();
-    match meta {
-        MetaTool::ListServers => Ok(Discovery(DiscoveryKind::ListServers(ops::list_servers(
-            args,
-            connections,
-        )?))),
+    let kind = match meta {
+        MetaTool::ListServers => DiscoveryKind::ListServers(ops::list_servers(args, &connections)?),
         MetaTool::Search => {
-            let (args, targets) = ops::parse_search(args, connections)?;
-            Ok(Discovery(DiscoveryKind::Search { args, targets }))
+            let (args, targets) = ops::parse_search(args, &connections)?;
+            DiscoveryKind::Search {
+                args,
+                targets,
+                connections,
+            }
         }
         MetaTool::Describe => {
             let describe = ops::parse_describe(args)?;
             let (name, connection) = connections
                 .get_key_value(&describe.server)
                 .ok_or_else(|| Relay::UnknownUpstream.error("unknown upstream"))?;
-            Ok(Discovery(DiscoveryKind::Describe {
+            DiscoveryKind::Describe {
                 server: name.clone(),
                 tools: describe.tools,
                 target: Targets::One(Target::tracked(name, connection)),
-            }))
+            }
         }
-        MetaTool::Execute => Err(ErrorData::internal_error(
-            "execute meta-tool must be routed through forward_interactive",
-            None,
-        )),
-    }
+        MetaTool::Execute => {
+            return Err(ErrorData::internal_error(
+                "execute meta-tool must be routed through forward_interactive",
+                None,
+            ));
+        }
+    };
+    Ok(Discovery { kind, filter })
 }
 
 pub(super) async fn dispatch_discovery(
@@ -230,16 +246,17 @@ pub(super) async fn dispatch_discovery(
     vault: &Vault,
     surface: Surface,
 ) -> Result<CallToolResponse, ErrorData> {
-    match discovery.0 {
+    let Discovery { kind, filter } = discovery;
+    match kind {
         DiscoveryKind::ListServers(response) => Ok(response),
-        DiscoveryKind::Search { args, targets } => {
-            let collected = aggregate::collect(targets, vault, snapshot.timeout, surface).await?;
-            ops::format_search(
-                collected,
-                &args,
-                &snapshot.progressive,
-                &snapshot.connections,
-            )
+        DiscoveryKind::Search {
+            args,
+            targets,
+            connections,
+        } => {
+            let collected =
+                aggregate::collect(targets, &filter, vault, snapshot.timeout, surface).await?;
+            ops::format_search(collected, &args, &snapshot.progressive, &connections)
         }
         DiscoveryKind::Describe {
             server,
@@ -247,7 +264,7 @@ pub(super) async fn dispatch_discovery(
             target,
         } => {
             let mut collected =
-                aggregate::collect(target, vault, snapshot.timeout, surface).await?;
+                aggregate::collect(target, &filter, vault, snapshot.timeout, surface).await?;
             let available = collected.batches.remove(&server).unwrap_or_default();
             ops::format_describe(&server, available, &tools)
         }

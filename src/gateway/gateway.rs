@@ -13,6 +13,7 @@ use super::forward;
 use super::handler::reject_cursor;
 use super::legacy;
 use super::parked::Key;
+use super::profile::Selection;
 use super::state::{AcquiredUpstream, Snapshot, State};
 use super::surface::Surface;
 use crate::config::Config;
@@ -94,13 +95,15 @@ impl Gateway {
         context: &RequestContext<RoleServer>,
     ) -> Result<Vec<T>, ErrorData> {
         reject_cursor(request)?;
-        let (snapshot, targets) = self.state.acquire_catalogue(&context.meta)?;
+        let (snapshot, filter, targets) = self
+            .state
+            .acquire_catalogue(&context.meta, &Selection::of(context))?;
         let surface = Surface::of(context);
 
         Self::admit(
             &snapshot.permits,
             context,
-            aggregate::aggregate(targets, &self.vault, snapshot.timeout, surface),
+            aggregate::aggregate(targets, &filter, &self.vault, snapshot.timeout, surface),
         )
         .await
     }

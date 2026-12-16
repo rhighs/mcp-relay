@@ -16,6 +16,7 @@ use super::failure::Relay;
 use super::forward;
 use super::gateway::Gateway;
 use super::parked::Key;
+use super::profile::Selection;
 use super::progressive;
 use super::response;
 use super::state::{CallPlan, ToolList};
@@ -52,15 +53,18 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         reject_cursor(request)?;
-        let (snapshot, plan) = self.state.acquire_tool_list(&context.meta)?;
+        let selection = Selection::of(&context);
+        let (snapshot, filter, plan) = self.state.acquire_tool_list(&context.meta, &selection)?;
         let surface = Surface::of(&context);
         let tools = match plan {
             ToolList::Progressive(entries) => {
-                let fut = progressive::list_tools(&snapshot, entries, &self.vault, surface);
+                let fut =
+                    progressive::list_tools(&snapshot, entries, &filter, &self.vault, surface);
                 Self::admit(&snapshot.permits, &context, fut).await?
             }
             ToolList::Catalogue(targets) => {
-                let fut = aggregate::aggregate(targets, &self.vault, snapshot.timeout, surface);
+                let fut =
+                    aggregate::aggregate(targets, &filter, &self.vault, snapshot.timeout, surface);
                 Self::admit(&snapshot.permits, &context, fut).await?
             }
         };
@@ -76,7 +80,10 @@ impl ServerHandler for Gateway {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        match self.state.acquire_tool_call(request, &context.meta)? {
+        match self
+            .state
+            .acquire_tool_call(request, &context.meta, &Selection::of(&context))?
+        {
             CallPlan::Discovery(snapshot, discovery) => {
                 let fut = progressive::dispatch_discovery(
                     discovery,
@@ -116,7 +123,9 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
         let key = Key::Prompt(request.name.clone());
-        let route = self.state.acquire_route(&request.name)?;
+        let route = self
+            .state
+            .acquire_route(&request.name, &Selection::of(&context))?;
         request.name = route.item;
 
         self.forward_interactive(
@@ -157,7 +166,9 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let (upstream, original) = parse_resource(&request.uri)?;
-        let target = self.state.acquire_upstream(&upstream)?;
+        let target = self
+            .state
+            .acquire_upstream(&upstream, &Selection::of(&context))?;
         let key = Key::Resource(resource_uri(&target.name, &original));
         request.uri = original;
 
@@ -178,14 +189,17 @@ impl ServerHandler for Gateway {
     ) -> Result<CompleteResult, ErrorData> {
         let target = match &mut request.r#ref {
             Reference::Prompt(prompt) => {
-                let route = self.state.acquire_route(&prompt.name)?;
+                let route = self
+                    .state
+                    .acquire_route(&prompt.name, &Selection::of(&context))?;
                 prompt.name = route.item;
                 route.upstream
             }
             Reference::Resource(template) => {
                 let (upstream, original) = parse_resource(&template.uri)?;
                 template.uri = original;
-                self.state.acquire_upstream(&upstream)?
+                self.state
+                    .acquire_upstream(&upstream, &Selection::of(&context))?
             }
             _ => return Err(Relay::Unsupported.error("unsupported completion reference")),
         };

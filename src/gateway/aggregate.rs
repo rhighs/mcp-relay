@@ -8,6 +8,7 @@ use rmcp::model::{Prompt, RequestMetaObject, Resource, ResourceTemplate, Tool};
 use rmcp::service::{Peer, RoleClient};
 
 use super::failure::{Relay, Scope, classify};
+use super::profile::Filter;
 use super::surface::Surface;
 use crate::naming::{MAX_NAME, UPSTREAM_SCOPE, prefixed, resource_uri, template_uri};
 use crate::upstream::{Connection, Connections, InFlightGuard};
@@ -21,6 +22,10 @@ pub(super) trait Item: Sized + Send + 'static {
     fn fetch(peer: Peer<RoleClient>) -> impl Future<Output = Result<Vec<Self>>> + Send;
 
     fn qualify(&mut self, upstream: &str) -> bool;
+
+    fn allowed(&self, _upstream: &str, _filter: &Filter) -> bool {
+        true
+    }
 }
 
 impl Item for Tool {
@@ -31,6 +36,10 @@ impl Item for Tool {
     fn qualify(&mut self, upstream: &str) -> bool {
         self.name = prefixed(upstream, &self.name).into();
         self.name.len() <= MAX_NAME
+    }
+
+    fn allowed(&self, upstream: &str, filter: &Filter) -> bool {
+        filter.allows_tool(upstream, &self.name)
     }
 }
 
@@ -119,6 +128,7 @@ pub(super) fn targets(
 
 pub(super) async fn collect<T: Item>(
     targets: Targets,
+    filter: &Filter,
     vault: &Vault,
     timeout: Duration,
     surface: Surface,
@@ -159,7 +169,8 @@ pub(super) async fn collect<T: Item>(
             .map_err(|_| Relay::Unavailable.error("upstream unavailable; run mcp-relay doctor"))?;
 
         match fetched {
-            Ok(items) => {
+            Ok(mut items) => {
+                items.retain(|item| item.allowed(&name, filter));
                 batches.insert(name, items);
             }
             Err(error) if scoped => {
@@ -181,11 +192,12 @@ pub(super) async fn collect<T: Item>(
 
 pub(super) async fn aggregate<T: Item>(
     targets: Targets,
+    filter: &Filter,
     vault: &Vault,
     timeout: Duration,
     surface: Surface,
 ) -> Result<Vec<T>, ErrorData> {
-    let collected = collect(targets, vault, timeout, surface).await?;
+    let collected = collect(targets, filter, vault, timeout, surface).await?;
     Ok(merge(collected.batches))
 }
 

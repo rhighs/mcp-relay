@@ -101,8 +101,10 @@ async fn reconcile_preserves_unchanged_evicts_changed_and_updates_settings() {
         &before.connections["cred"],
     );
 
-    let in_flight = state.acquire_upstream("disable").unwrap();
-    let catalogue_targets = state.acquire_catalogue(&RequestMetaObject::new()).unwrap();
+    let in_flight = state.acquire_upstream("disable", &Selection::Root).unwrap();
+    let catalogue_targets = state
+        .acquire_catalogue(&RequestMetaObject::new(), &Selection::Root)
+        .unwrap();
 
     let mut next = base_config();
     next.upstreams.remove("remove");
@@ -193,7 +195,7 @@ async fn reconcile_preserves_unchanged_evicts_changed_and_updates_settings() {
     assert_eq!(resized_snap.permits.available_permits(), 8);
 
     let kept_before_close = resized_snap.connections["keep"].clone();
-    let draining_guard = state.acquire_upstream("added").unwrap();
+    let draining_guard = state.acquire_upstream("added", &Selection::Root).unwrap();
     let mut without_added = resized.clone();
     without_added.upstreams.remove("added");
     state.reconcile(&without_added, &BTreeSet::new());
@@ -227,12 +229,13 @@ async fn progressive_list_and_discovery_plans_hold_in_flight_guards_across_recon
     let before = state.snapshot();
     let meta = RequestMetaObject::new();
 
-    let list_plan = state.acquire_tool_list(&meta).unwrap();
+    let list_plan = state.acquire_tool_list(&meta, &Selection::Root).unwrap();
     let search_plan = state
         .acquire_tool_call(
             CallToolRequestParams::new("search_tools")
                 .with_arguments(args_object(serde_json::json!({"server": "beta"}))),
             &meta,
+            &Selection::Root,
         )
         .unwrap();
     let describe_plan = state
@@ -241,14 +244,19 @@ async fn progressive_list_and_discovery_plans_hold_in_flight_guards_across_recon
                 serde_json::json!({"server": "alpha", "tool": "echo"}),
             )),
             &meta,
+            &Selection::Root,
         )
         .unwrap();
-    assert!(matches!(list_plan.1, ToolList::Progressive(_)));
+    assert!(matches!(list_plan.2, ToolList::Progressive(_)));
     assert!(matches!(search_plan, CallPlan::Discovery(_, _)));
     assert!(matches!(describe_plan, CallPlan::Discovery(_, _)));
 
     let blocked = state
-        .acquire_tool_call(CallToolRequestParams::new("beta__echo"), &meta)
+        .acquire_tool_call(
+            CallToolRequestParams::new("beta__echo"),
+            &meta,
+            &Selection::Root,
+        )
         .unwrap_err();
     assert!(blocked.message.contains("direct calls are disabled"));
 
@@ -289,6 +297,113 @@ async fn new_and_reconcile_carry_profiles() {
         .insert("analytics".into(), vec!["reconf".into()]);
     state.reconcile(&edited, &BTreeSet::new());
     assert_eq!(state.snapshot().profiles, edited.profiles);
+
+    state.close().await;
+}
+
+fn sre() -> Selection {
+    Selection::Profiles(vec!["sre".into()])
+}
+
+fn profiled(disclosure: Disclosure) -> State {
+    let mut config = base_config();
+    config.disclosure = disclosure;
+    config
+        .profiles
+        .insert("sre".into(), vec!["keep".into(), "cred:list_*".into()]);
+    State::new(&config)
+}
+
+fn names(targets: &Targets) -> Vec<&str> {
+    match targets {
+        Targets::All(entries) => entries.iter().map(|target| target.name.as_str()).collect(),
+        Targets::One(target) => vec![target.name.as_str()],
+    }
+}
+
+#[tokio::test]
+async fn profile_narrows_catalogue_and_tool_list_targets() {
+    let state = profiled(Disclosure::Flat);
+    let meta = RequestMetaObject::new();
+
+    let (_, filter, targets) = state.acquire_catalogue(&meta, &sre()).unwrap();
+    assert_eq!(names(&targets), ["cred", "keep"]);
+    assert!(filter.allows_tool("cred", "list_keys"));
+    assert!(!filter.allows_tool("cred", "delete_key"));
+
+    let (_, _, plan) = state.acquire_tool_list(&meta, &sre()).unwrap();
+    assert!(matches!(&plan, ToolList::Catalogue(targets) if names(targets) == ["cred", "keep"]));
+
+    let mut scoped = RequestMetaObject::new();
+    scoped.insert(UPSTREAM_SCOPE.into(), serde_json::json!("remove"));
+    assert!(state.acquire_tool_list(&scoped, &sre()).is_err());
+    assert!(state.acquire_tool_list(&scoped, &Selection::Root).is_ok());
+
+    let error = state
+        .acquire_catalogue(&meta, &Selection::Profiles(vec!["ops".into()]))
+        .unwrap_err();
+    assert!(error.message.contains("unknown profile \"ops\""));
+
+    state.close().await;
+}
+
+#[tokio::test]
+async fn profile_rejects_out_of_profile_calls_and_routes() {
+    let state = profiled(Disclosure::Flat);
+    let meta = RequestMetaObject::new();
+
+    for name in ["cred__delete_key", "remove__anything"] {
+        let error = state
+            .acquire_tool_call(CallToolRequestParams::new(name), &meta, &sre())
+            .unwrap_err();
+        assert_eq!(error.message, format!("tool not in profile {name}"));
+    }
+    let allowed = state
+        .acquire_tool_call(CallToolRequestParams::new("cred__list_keys"), &meta, &sre())
+        .unwrap();
+    assert!(matches!(allowed, CallPlan::Forward(_, _, _)));
+
+    let error = state.acquire_route("remove__prompt", &sre()).unwrap_err();
+    assert_eq!(error.message, "server not in profile remove");
+    assert!(state.acquire_upstream("remove", &sre()).is_err());
+    assert!(state.acquire_route("cred__any_prompt", &sre()).is_ok());
+    assert!(
+        state
+            .acquire_route("remove__prompt", &Selection::Root)
+            .is_ok()
+    );
+
+    state.close().await;
+}
+
+#[tokio::test]
+async fn profile_rejects_out_of_profile_execute_and_discovery() {
+    let state = profiled(Disclosure::Progressive);
+    let meta = RequestMetaObject::new();
+    let execute = |arguments: serde_json::Value| {
+        CallToolRequestParams::new("execute_tool").with_arguments(args_object(arguments))
+    };
+
+    let error = state
+        .acquire_tool_call(
+            execute(serde_json::json!({"server": "cred", "tool": "delete_key"})),
+            &meta,
+            &sre(),
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "tool not in profile cred__delete_key");
+    let allowed = state
+        .acquire_tool_call(
+            execute(serde_json::json!({"tool": "keep__run"})),
+            &meta,
+            &sre(),
+        )
+        .unwrap();
+    assert!(matches!(allowed, CallPlan::Forward(_, _, _)));
+
+    let search = CallToolRequestParams::new("search_tools")
+        .with_arguments(args_object(serde_json::json!({"server": "remove"})));
+    assert!(state.acquire_tool_call(search, &meta, &sre()).is_err());
 
     state.close().await;
 }
