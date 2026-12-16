@@ -2,6 +2,7 @@ mod aggregate;
 mod failure;
 mod forward;
 mod gateway;
+mod handler;
 mod legacy;
 mod parked;
 #[cfg_attr(
