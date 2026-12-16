@@ -189,12 +189,14 @@ mod tests {
         let oauth = Upstream::Http {
             url: "https://example.com/mcp".into(),
             auth: Auth::Oauth,
+            headers: BTreeMap::new(),
             enabled: true,
             disclosure: crate::config::UpstreamDisclosure::Inherit,
         };
         let bearer = Upstream::Http {
             url: "https://example.com/mcp".into(),
             auth: Auth::Bearer,
+            headers: BTreeMap::new(),
             enabled: true,
             disclosure: crate::config::UpstreamDisclosure::Inherit,
         };

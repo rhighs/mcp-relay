@@ -7,4 +7,4 @@ pub(crate) use files::{
     write_private_new,
 };
 pub(crate) use lock::{LOCK_WAIT, lock};
-pub(crate) use oauth_store::OAuthStore;
+pub(crate) use oauth_store::{LoadedOAuth, OAuthStore};

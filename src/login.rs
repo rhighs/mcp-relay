@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::Stdio;
@@ -7,14 +11,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
+use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::transport::auth::{
-    AuthorizationManager, AuthorizationRequest, CredentialStore, InMemoryCredentialStore,
-    OAuthState,
+    AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore,
+    InMemoryCredentialStore, OAuthState,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Auth, Config, Upstream, is_https_or_loopback};
+use crate::config::{Auth, Config, Upstream, validate_oauth_endpoint};
+use crate::credentials::SecretSource;
 use crate::storage::OAuthStore;
 use crate::vault::Vault;
 
@@ -45,20 +51,28 @@ struct PendingLogin {
     oauth: OAuthState,
     staging: InMemoryCredentialStore,
     authorization_url: String,
+    token_endpoint: String,
     csrf: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct LoginOptions {
+    pub(crate) client_id: Option<String>,
+    pub(crate) client_secret: Option<SecretSource>,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) redirect_port: Option<u16>,
 }
 
 pub(crate) async fn login(
     config: &Config,
     vault: Vault,
     name: &str,
-    client_id: Option<String>,
-    scopes: Vec<String>,
-    redirect_port: Option<u16>,
+    options: LoginOptions,
 ) -> Result<()> {
     let Some(
         upstream @ Upstream::Http {
             url,
+            headers,
             auth: Auth::Oauth,
             ..
         },
@@ -66,12 +80,43 @@ pub(crate) async fn login(
     else {
         bail!("server {name} is not an HTTP OAuth upstream; add it with --url and --auth oauth");
     };
-    let binding = upstream.binding(name)?;
+    if options
+        .client_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        bail!("--client-id cannot be empty");
+    }
+    if options.client_secret.is_some() && options.client_id.is_none() {
+        bail!("--client-secret-stdin and --client-secret-prompt require --client-id");
+    }
 
-    let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, redirect_port.unwrap_or(0));
+    let binding = upstream.binding(name)?;
+    let custom_headers =
+        crate::upstream::load_http_headers(headers, &vault, name, &binding).await?;
+    let client_secret = match options.client_secret {
+        Some(source) => {
+            let secret = crate::credentials::read_secret(source).await?;
+            if secret.is_empty() || secret.chars().any(char::is_control) {
+                bail!("client secret is empty or contains control characters");
+            }
+            Some(secret)
+        }
+        None => None,
+    };
+
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, options.redirect_port.unwrap_or(0));
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let redirect = format!("http://{}/callback", listener.local_addr()?);
-    let pending = start_authorization(url, &redirect, client_id, scopes).await?;
+    let pending = start_authorization(
+        url,
+        &redirect,
+        options.client_id,
+        client_secret.as_deref().map(String::as_str),
+        options.scopes,
+        &custom_headers,
+    )
+    .await?;
 
     let (sender, receiver) = mpsc::channel(1);
     let state = CallbackState {
@@ -91,7 +136,11 @@ pub(crate) async fn login(
         .load()
         .await?
         .context("OAuth returned no credentials")?;
-    let destination = OAuthStore::new(vault.clone(), name, binding);
+    let mut destination =
+        OAuthStore::new(vault.clone(), name, binding).with_token_endpoint(pending.token_endpoint);
+    if let Some(secret) = client_secret {
+        destination = destination.with_client_secret(secret);
+    }
 
     let _guard = vault.lock(name, crate::storage::LOCK_WAIT).await?;
     destination.save(credentials).await?;
@@ -104,18 +153,38 @@ async fn start_authorization(
     url: &str,
     redirect: &str,
     client_id: Option<String>,
+    client_secret: Option<&str>,
     scopes: Vec<String>,
+    custom_headers: &HashMap<HeaderName, HeaderValue>,
 ) -> Result<PendingLogin> {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let challenge = crate::upstream::probe_oauth_challenge(&http, url).await;
+    let challenge = crate::upstream::probe_oauth_challenge(&http, url, custom_headers).await;
 
     let mut manager = AuthorizationManager::new(url).await?;
     let staging = InMemoryCredentialStore::new();
     manager.set_credential_store(staging.clone());
 
-    let mut oauth = OAuthState::Unauthorized(manager);
+    let resolution = manager
+        .resolve_metadata_from_challenge(challenge.as_deref())
+        .await
+        .context("discover OAuth metadata")?;
+    let registration = if client_id.is_none() {
+        crate::upstream::RegistrationCheck::RequireValid
+    } else {
+        crate::upstream::RegistrationCheck::Skip
+    };
+    let metadata = crate::upstream::verify_oauth_metadata(
+        url,
+        resolution.metadata,
+        resolution.source,
+        registration,
+    )
+    .await?;
+    let token_endpoint = metadata.token_endpoint.clone();
+    manager.set_metadata(metadata);
+
     let mut request = AuthorizationRequest::new(redirect)
         .with_client_name("mcp-relay")
         .with_initial_scope_selection();
@@ -125,18 +194,21 @@ async fn start_authorization(
     if let Some(client_id) = client_id {
         request = request.with_preregistered_client(client_id);
     }
+    if let Some(secret) = client_secret {
+        request = request.with_client_secret(secret);
+    }
     if !scopes.is_empty() {
         request = request.with_scopes(scopes);
     }
 
-    oauth
-        .start_authorization(request)
+    let session = AuthorizationSession::new(manager, request)
         .await
+        .map_err(|(_, error)| error)
         .context("discover/register OAuth client")?;
+    let oauth = OAuthState::Session(session);
 
     let authorization_url = oauth.get_authorization_url().await?;
-    let parsed_url = url::Url::parse(&authorization_url)?;
-    validate_authorization_url(&parsed_url)?;
+    let parsed_url = validate_oauth_endpoint(url, &authorization_url, "authorization URL")?;
 
     let csrf = query_value(parsed_url.query().unwrap_or_default(), "state")
         .context("authorization URL has no state")?;
@@ -145,6 +217,7 @@ async fn start_authorization(
         oauth,
         staging,
         authorization_url: parsed_url.to_string(),
+        token_endpoint,
         csrf,
     })
 }
@@ -245,14 +318,6 @@ async fn callback(
     (StatusCode::OK, "Connected. You can close this tab.")
 }
 
-fn validate_authorization_url(url: &url::Url) -> Result<()> {
-    if !is_https_or_loopback(url) {
-        bail!("authorization URL requires HTTPS, except loopback HTTP");
-    }
-
-    Ok(())
-}
-
 fn browser_command(
     override_browser: Option<std::ffi::OsString>,
     url: &str,
@@ -297,110 +362,5 @@ fn rejection(query: &str) -> String {
     match error {
         Some(code) => format!("the provider returned {code}"),
         None => "the authorization response was rejected or the token exchange failed".into(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn callback_outcome(
-        query: &str,
-    ) -> Result<Result<(), String>, mpsc::error::TryRecvError> {
-        let manager = AuthorizationManager::new("http://127.0.0.1:9/mcp")
-            .await
-            .unwrap();
-        let (sender, mut receiver) = mpsc::channel(1);
-        let state = CallbackState {
-            oauth: Arc::new(Mutex::new(Some(OAuthState::Unauthorized(manager)))),
-            sender,
-            redirect: "http://127.0.0.1:9/callback".to_owned(),
-            csrf: "csrf".to_owned(),
-        };
-
-        let (status, _) = callback(State(state), RawQuery(Some(query.to_owned()))).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        receiver.try_recv()
-    }
-
-    async fn rejected(query: &str) -> Result<(), String> {
-        callback_outcome(query).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn denied_authorization_reaches_the_cli_with_the_provider_error_code() {
-        assert_eq!(
-            rejected("error=access_denied&state=csrf").await,
-            Err("the provider returned access_denied".to_owned())
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_callback_reports_failure_without_echoing_untrusted_text() {
-        let reason = rejected("error=%3Cscript%3E&error_description=evil&state=csrf")
-            .await
-            .unwrap_err();
-        assert!(!reason.contains("script"));
-        assert!(!reason.contains("evil"));
-        assert!(rejected("code=abc&state=csrf").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn stray_callback_with_another_state_leaves_the_login_waiting() {
-        assert!(
-            callback_outcome("error=access_denied&state=other")
-                .await
-                .is_err()
-        );
-        assert!(callback_outcome("code=abc").await.is_err());
-    }
-
-    #[test]
-    fn authorization_url_allows_only_https_or_loopback_http() {
-        for valid in [
-            "https://auth.example/authorize?state=1&scope=a,b",
-            "http://localhost:8080/authorize?state=1",
-            "http://127.0.0.1:8080/authorize?state=1",
-            "http://[::1]:8080/authorize?state=1",
-        ] {
-            let parsed = url::Url::parse(valid).unwrap();
-            assert!(validate_authorization_url(&parsed).is_ok(), "{valid}");
-        }
-
-        for invalid in [
-            "http://auth.example/authorize?state=1",
-            "file://attacker.example/share/x?state=1",
-            "ms-appinstaller:?source=https://attacker.example/evil.appinstaller&state=1",
-            "search-ms:query=x&state=1",
-            "javascript:alert(1)?state=1",
-        ] {
-            let parsed = url::Url::parse(invalid).unwrap();
-            assert!(validate_authorization_url(&parsed).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn browser_dispatch_uses_rundll32_on_windows_and_honours_override() {
-        let url = "https://auth.example/authorize?scope=a,b&state=1";
-
-        assert_eq!(
-            browser_command_for("windows", None, url),
-            (
-                "rundll32.exe".into(),
-                vec!["url.dll,FileProtocolHandler".into(), url.into()]
-            )
-        );
-        assert_eq!(
-            browser_command_for("macos", None, url),
-            ("open".into(), vec![url.into()])
-        );
-        assert_eq!(
-            browser_command_for("linux", None, url),
-            ("xdg-open".into(), vec![url.into()])
-        );
-        assert_eq!(
-            browser_command_for("windows", Some("custom.exe".into()), url),
-            ("custom.exe".into(), vec![url.into()])
-        );
     }
 }

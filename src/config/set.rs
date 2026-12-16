@@ -141,6 +141,8 @@ fn parse_pinned_tools(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
     use crate::config::Auth;
 
     #[test]
@@ -151,6 +153,7 @@ mod tests {
             Upstream::Http {
                 url: "https://example.com/mcp".into(),
                 auth: Auth::Bearer,
+                headers: BTreeMap::new(),
                 enabled: true,
                 disclosure: UpstreamDisclosure::Inherit,
             },

@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -6,7 +9,10 @@ use clap::Subcommand;
 use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
-use crate::config::{Auth, Config, Credentials, Upstream};
+use crate::config::{
+    Auth, Config, Credentials, Upstream, validate_header_name, validate_header_value,
+    validate_headers,
+};
 use crate::vault::{CREDENTIALS_FILE, Vault};
 
 const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -38,18 +44,24 @@ pub(crate) enum AuthCommand {
         name: String,
         #[arg(long)]
         client_id: Option<String>,
+        #[arg(long, requires = "client_id", conflicts_with = "client_secret_prompt")]
+        client_secret_stdin: bool,
+        #[arg(long, requires = "client_id", conflicts_with = "client_secret_stdin")]
+        client_secret_prompt: bool,
         #[arg(long)]
         scope: Vec<String>,
         #[arg(long)]
         redirect_port: Option<u16>,
     },
     #[command(
-        about = "Store a bearer token or stdio environment secret from a masked prompt or stdin"
+        about = "Store a bearer token, secret HTTP header, or stdio environment secret from a masked prompt or stdin"
     )]
     Set {
         name: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "header")]
         env: Option<String>,
+        #[arg(long, conflicts_with = "env")]
+        header: Option<String>,
         #[arg(long)]
         stdin: bool,
     },
@@ -59,9 +71,16 @@ pub(crate) enum AuthCommand {
     Status,
 }
 
-enum SecretSource {
-    Prompt,
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SecretSource {
+    Prompt(&'static str),
     Stdin,
+}
+
+enum SetTarget {
+    Bearer,
+    Env(String),
+    Header(String),
 }
 
 pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthCommand) -> Result<()> {
@@ -79,9 +98,34 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
         AuthCommand::Login {
             name,
             client_id,
+            client_secret_stdin,
+            client_secret_prompt,
             scope,
             redirect_port,
-        } => crate::login::login(&config, vault, &name, client_id, scope, redirect_port).await,
+        } => {
+            let client_secret = match (client_secret_stdin, client_secret_prompt) {
+                (true, false) => Some(SecretSource::Stdin),
+                (false, true) => Some(SecretSource::Prompt("OAuth client secret: ")),
+                (false, false) => None,
+                (true, true) => {
+                    bail!(
+                        "--client-secret-stdin and --client-secret-prompt cannot be used together"
+                    )
+                }
+            };
+            crate::login::login(
+                &config,
+                vault,
+                &name,
+                crate::login::LoginOptions {
+                    client_id,
+                    client_secret,
+                    scopes: scope,
+                    redirect_port,
+                },
+            )
+            .await
+        }
         AuthCommand::Logout { name } => {
             if !config.upstreams.contains_key(&name) {
                 bail!("unknown server {name}; run mcp-relay list to see configured servers");
@@ -90,13 +134,24 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
             println!("Local credential removed. Running relays reload automatically.");
             Ok(())
         }
-        AuthCommand::Set { name, env, stdin } => {
+        AuthCommand::Set {
+            name,
+            env,
+            header,
+            stdin,
+        } => {
+            let target = match (env, header) {
+                (Some(var), None) => SetTarget::Env(var),
+                (None, Some(header_name)) => SetTarget::Header(header_name),
+                (None, None) => SetTarget::Bearer,
+                (Some(_), Some(_)) => bail!("--env and --header cannot be used together"),
+            };
             let source = if stdin {
                 SecretSource::Stdin
             } else {
-                SecretSource::Prompt
+                SecretSource::Prompt("Secret value: ")
             };
-            set(&config, &vault, name, env, source).await
+            set(&config, &vault, &name, target, source).await
         }
         AuthCommand::Status => status(&config, &vault).await,
     }
@@ -105,48 +160,13 @@ pub(crate) async fn run(home: &Path, key_file: Option<&Path>, command: AuthComma
 async fn set(
     config: &Config,
     vault: &Vault,
-    name: String,
-    env: Option<String>,
+    name: &str,
+    target: SetTarget,
     source: SecretSource,
 ) -> Result<()> {
-    let upstream = config.upstreams.get(&name).with_context(|| {
-        format!("unknown server {name}; run mcp-relay list to see configured servers")
-    })?;
-
-    let binding = match upstream {
-        Upstream::Http {
-            auth: Auth::Bearer, ..
-        } if env.is_none() => upstream.binding(&name)?,
-        Upstream::Stdio { .. } if env.is_some() => upstream.binding(&name)?,
-        _ => bail!(
-            "credential target does not match server {name}; use --auth bearer for HTTP servers or --env VARIABLE for stdio servers"
-        ),
-    };
-
-    if let Some(key) = &env {
-        valid_env_name(key)?;
-    }
-
+    let binding = validate_set_target(config, name, &target)?;
     let secret = read_secret(source).await?;
-    if secret.is_empty() || secret.chars().any(char::is_control) {
-        bail!("secret is empty or contains control characters");
-    }
-    if env.is_none() && secret.chars().any(char::is_whitespace) {
-        bail!("bearer token cannot contain whitespace");
-    }
-
-    if let Some(key) = env {
-        let bytes = vault.read_json(&name, &binding).await?;
-        let mut variables: BTreeMap<String, String> = match bytes {
-            Some(bytes) => serde_json::from_slice(&bytes)?,
-            None => BTreeMap::new(),
-        };
-        variables.insert(key, secret.to_string());
-        let value = serde_json::to_value(&variables)?;
-        vault.write_json(&name, &binding, &value).await?;
-    } else {
-        vault.write(&name, &binding, secret.as_bytes()).await?;
-    }
+    store_secret(vault, name, &binding, target, secret).await?;
 
     match vault.storage() {
         Credentials::Vault => {
@@ -159,31 +179,110 @@ async fn set(
     Ok(())
 }
 
-async fn status(config: &Config, vault: &Vault) -> Result<()> {
-    for (name, upstream) in &config.upstreams {
-        let binding = upstream.binding(name)?;
-        let summary = match upstream {
-            Upstream::Http {
-                auth: Auth::None, ..
-            } => "no auth required".to_owned(),
+fn validate_set_target(config: &Config, name: &str, target: &SetTarget) -> Result<String> {
+    let upstream = config.upstreams.get(name).with_context(|| {
+        format!("unknown server {name}; run mcp-relay list to see configured servers")
+    })?;
+
+    match (upstream, target) {
+        (
             Upstream::Http {
                 auth: Auth::Bearer, ..
-            } => match vault.read_string(name, &binding).await {
-                Ok(Some(_)) => "bearer token stored".to_owned(),
-                Ok(None) => format!("missing bearer token (run mcp-relay auth set {name})"),
-                Err(_) => format!("invalid credential (run mcp-relay auth set {name})"),
             },
-            Upstream::Http {
-                auth: Auth::Oauth, ..
-            } => match vault.read_json(name, &binding).await {
-                Ok(Some(bytes)) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(value) => describe_oauth_status(name, &value),
-                    Err(_) => format!("invalid credential (run mcp-relay auth login {name})"),
-                },
-                Ok(None) => format!("not logged in (run mcp-relay auth login {name})"),
+            SetTarget::Bearer,
+        ) => upstream.binding(name),
+        (Upstream::Http { .. }, SetTarget::Header(header_name)) => {
+            validate_header_name(header_name)?;
+            upstream.binding(name)
+        }
+        (Upstream::Stdio { .. }, SetTarget::Env(key)) => {
+            valid_env_name(key)?;
+            upstream.binding(name)
+        }
+        _ => bail!(
+            "credential target does not match server {name}; use --auth bearer for bearer tokens, --header NAME for HTTP servers, or --env VARIABLE for stdio servers"
+        ),
+    }
+}
+
+async fn store_secret(
+    vault: &Vault,
+    name: &str,
+    binding: &str,
+    target: SetTarget,
+    secret: Zeroizing<String>,
+) -> Result<()> {
+    if secret.is_empty() || secret.chars().any(char::is_control) {
+        bail!("secret is empty or contains control characters");
+    }
+
+    match target {
+        SetTarget::Bearer => {
+            if secret.chars().any(char::is_whitespace) {
+                bail!("bearer token cannot contain whitespace");
+            }
+            vault.write(name, binding, secret.as_bytes()).await
+        }
+        SetTarget::Env(key) => {
+            let bytes = vault.read_json(name, binding).await?;
+            let mut variables: BTreeMap<String, String> = match bytes {
+                Some(bytes) => serde_json::from_slice(&bytes)?,
+                None => BTreeMap::new(),
+            };
+            variables.insert(key, secret.to_string());
+            let value = serde_json::to_value(&variables)?;
+            vault.write_json(name, binding, &value).await
+        }
+        SetTarget::Header(header_name) => {
+            validate_header_name(&header_name)?;
+            validate_header_value(&secret)?;
+            let mut headers = vault.read_headers(name, binding).await?.unwrap_or_default();
+            headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&header_name));
+            headers.insert(header_name, secret.to_string());
+            validate_headers(&headers)?;
+            vault.write_headers(name, binding, &headers).await
+        }
+    }
+}
+
+async fn status(config: &Config, vault: &Vault) -> Result<()> {
+    for (name, upstream) in &config.upstreams {
+        let summary = status_summary(name, upstream, vault).await?;
+        println!(
+            "{name:20} {:6} {:7} {summary}",
+            upstream.kind(),
+            upstream.auth_label()
+        );
+    }
+
+    Ok(())
+}
+
+async fn status_summary(name: &str, upstream: &Upstream, vault: &Vault) -> Result<String> {
+    let binding = upstream.binding(name)?;
+    let base = match upstream {
+        Upstream::Http {
+            auth: Auth::None, ..
+        } => "no auth required".to_owned(),
+        Upstream::Http {
+            auth: Auth::Bearer, ..
+        } => match vault.read_string(name, &binding).await {
+            Ok(Some(_)) => "bearer token stored".to_owned(),
+            Ok(None) => format!("missing bearer token (run mcp-relay auth set {name})"),
+            Err(_) => format!("invalid credential (run mcp-relay auth set {name})"),
+        },
+        Upstream::Http {
+            auth: Auth::Oauth, ..
+        } => match vault.read_json(name, &binding).await {
+            Ok(Some(bytes)) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(value) => describe_oauth_status(name, &value),
                 Err(_) => format!("invalid credential (run mcp-relay auth login {name})"),
             },
-            Upstream::Stdio { .. } => match vault.read_json(name, &binding).await {
+            Ok(None) => format!("not logged in (run mcp-relay auth login {name})"),
+            Err(_) => format!("invalid credential (run mcp-relay auth login {name})"),
+        },
+        Upstream::Stdio { .. } => {
+            return Ok(match vault.read_json(name, &binding).await {
                 Ok(Some(bytes)) => match serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
                 {
                     Ok(vars) if !vars.is_empty() => {
@@ -194,16 +293,18 @@ async fn status(config: &Config, vault: &Vault) -> Result<()> {
                 },
                 Ok(None) => "no env secrets".to_owned(),
                 Err(_) => "invalid env credential".to_owned(),
-            },
-        };
-        println!(
-            "{name:20} {:6} {:7} {summary}",
-            upstream.kind(),
-            upstream.auth_label()
-        );
-    }
+            });
+        }
+    };
 
-    Ok(())
+    Ok(match vault.read_headers(name, &binding).await {
+        Ok(Some(headers)) if !headers.is_empty() => {
+            let keys: Vec<&str> = headers.keys().map(String::as_str).collect();
+            format!("{base}; secret headers: {}", keys.join(", "))
+        }
+        Ok(_) => base,
+        Err(_) => format!("{base}; invalid secret headers"),
+    })
 }
 
 fn describe_oauth_status(name: &str, value: &serde_json::Value) -> String {
@@ -243,7 +344,7 @@ fn describe_oauth_status(name: &str, value: &serde_json::Value) -> String {
     }
 }
 
-async fn read_secret(source: SecretSource) -> Result<Zeroizing<String>> {
+pub(crate) async fn read_secret(source: SecretSource) -> Result<Zeroizing<String>> {
     match source {
         SecretSource::Stdin => {
             let limit = u64::try_from(MAX_SECRET_BYTES)? + 1;
@@ -261,8 +362,8 @@ async fn read_secret(source: SecretSource) -> Result<Zeroizing<String>> {
                 input.trim_end_matches(['\r', '\n']).to_owned(),
             ))
         }
-        SecretSource::Prompt => Ok(Zeroizing::new(
-            tokio::task::spawn_blocking(|| rpassword::prompt_password("Secret value: ")).await??,
+        SecretSource::Prompt(label) => Ok(Zeroizing::new(
+            tokio::task::spawn_blocking(move || rpassword::prompt_password(label)).await??,
         )),
     }
 }
