@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
+use axum::http::request::Parts;
+use rmcp::service::{RequestContext, RoleServer};
 
 use crate::config::parse_profile_entry;
+use crate::upstream::Connections;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Selection {
@@ -23,6 +26,15 @@ pub(crate) enum Scope {
 }
 
 impl Selection {
+    pub(crate) fn of(context: &RequestContext<RoleServer>) -> Self {
+        context
+            .extensions
+            .get::<Parts>()
+            .and_then(|parts| parts.extensions.get::<Self>())
+            .cloned()
+            .unwrap_or(Self::Root)
+    }
+
     pub(crate) fn parse(segment: Option<&str>) -> Result<Self> {
         let Some(segment) = segment else {
             return Ok(Self::Root);
@@ -71,6 +83,14 @@ impl Selection {
 }
 
 impl Filter {
+    pub(crate) fn connections(&self, connections: &Connections) -> Connections {
+        connections
+            .iter()
+            .filter(|(name, _)| self.allows_server(name))
+            .map(|(name, connection)| (name.clone(), connection.clone()))
+            .collect()
+    }
+
     pub(crate) fn allows_server(&self, server: &str) -> bool {
         match self {
             Self::All => true,

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::aggregate::{self, Target, Targets};
 use super::failure::Relay;
 use super::parked::{Key, Parked};
+use super::profile::{Filter, Selection};
 use super::progressive::{self, Discovery, MetaTool};
 use crate::config::{Config, Disclosure, ProgressiveConfig};
 use crate::naming::{UPSTREAM_SCOPE, prefixed, split_name};
@@ -35,11 +36,24 @@ impl Snapshot {
         progressive::is_active(self.disclosure, &self.connections)
     }
 
-    fn acquire_upstream(self: &Arc<Self>, name: &str) -> Result<AcquiredUpstream, ErrorData> {
+    fn filter(&self, selection: &Selection) -> Result<Filter, ErrorData> {
+        selection
+            .resolve(&self.profiles)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+    }
+
+    fn acquire_upstream(
+        self: &Arc<Self>,
+        name: &str,
+        filter: &Filter,
+    ) -> Result<AcquiredUpstream, ErrorData> {
         let (name, connection) = self
             .connections
             .get_key_value(name)
             .ok_or_else(|| Relay::UnknownUpstream.error("unknown upstream"))?;
+        if !filter.allows_server(name) {
+            return Err(not_in_profile("server", name));
+        }
         let in_flight = connection.track();
 
         Ok(AcquiredUpstream {
@@ -50,9 +64,13 @@ impl Snapshot {
         })
     }
 
-    fn acquire_route(self: &Arc<Self>, qualified: &str) -> Result<AcquiredRoute, ErrorData> {
+    fn acquire_route(
+        self: &Arc<Self>,
+        qualified: &str,
+        filter: &Filter,
+    ) -> Result<AcquiredRoute, ErrorData> {
         let (upstream, item) = split_name(qualified)?;
-        let upstream = self.acquire_upstream(upstream)?;
+        let upstream = self.acquire_upstream(upstream, filter)?;
 
         Ok(AcquiredRoute {
             upstream,
@@ -137,37 +155,50 @@ impl State {
         &self.0.parked
     }
 
-    pub(super) fn acquire_upstream(&self, name: &str) -> Result<AcquiredUpstream, ErrorData> {
-        self.with_snapshot(|snapshot| snapshot.acquire_upstream(name))
+    pub(super) fn acquire_upstream(
+        &self,
+        name: &str,
+        selection: &Selection,
+    ) -> Result<AcquiredUpstream, ErrorData> {
+        self.with_snapshot(|snapshot| snapshot.acquire_upstream(name, &snapshot.filter(selection)?))
     }
 
-    pub(super) fn acquire_route(&self, qualified: &str) -> Result<AcquiredRoute, ErrorData> {
-        self.with_snapshot(|snapshot| snapshot.acquire_route(qualified))
+    pub(super) fn acquire_route(
+        &self,
+        qualified: &str,
+        selection: &Selection,
+    ) -> Result<AcquiredRoute, ErrorData> {
+        self.with_snapshot(|snapshot| {
+            snapshot.acquire_route(qualified, &snapshot.filter(selection)?)
+        })
     }
 
     pub(super) fn acquire_catalogue(
         &self,
         meta: &RequestMetaObject,
-    ) -> Result<(Arc<Snapshot>, Targets), ErrorData> {
+        selection: &Selection,
+    ) -> Result<(Arc<Snapshot>, Filter, Targets), ErrorData> {
         self.with_snapshot(|snapshot| {
-            Ok((
-                Arc::clone(snapshot),
-                aggregate::targets(&snapshot.connections, meta)?,
-            ))
+            let filter = snapshot.filter(selection)?;
+            let targets = aggregate::targets(&filter.connections(&snapshot.connections), meta)?;
+            Ok((Arc::clone(snapshot), filter, targets))
         })
     }
 
     pub(super) fn acquire_tool_list(
         &self,
         meta: &RequestMetaObject,
-    ) -> Result<(Arc<Snapshot>, ToolList), ErrorData> {
+        selection: &Selection,
+    ) -> Result<(Arc<Snapshot>, Filter, ToolList), ErrorData> {
         self.with_snapshot(|snapshot| {
+            let filter = snapshot.filter(selection)?;
+            let connections = filter.connections(&snapshot.connections);
             let plan = if snapshot.progressive_active() && !meta.contains_key(UPSTREAM_SCOPE) {
-                ToolList::Progressive(progressive::list_targets(snapshot))
+                ToolList::Progressive(progressive::list_targets(snapshot, &connections))
             } else {
-                ToolList::Catalogue(aggregate::targets(&snapshot.connections, meta)?)
+                ToolList::Catalogue(aggregate::targets(&connections, meta)?)
             };
-            Ok((Arc::clone(snapshot), plan))
+            Ok((Arc::clone(snapshot), filter, plan))
         })
     }
 
@@ -175,26 +206,36 @@ impl State {
         &self,
         request: CallToolRequestParams,
         meta: &RequestMetaObject,
+        selection: &Selection,
     ) -> Result<CallPlan, ErrorData> {
         self.with_snapshot(|snapshot| {
+            let filter = snapshot.filter(selection)?;
             if snapshot.progressive_active()
                 && let Some(meta_tool) =
                     progressive::resolve_meta_tool(&snapshot.progressive, &request.name)
             {
                 if meta_tool != MetaTool::Execute {
+                    let connections = filter.connections(&snapshot.connections);
                     let discovery =
-                        progressive::prepare_discovery(meta_tool, &request, &snapshot.connections)?;
+                        progressive::prepare_discovery(meta_tool, &request, connections, filter)?;
                     return Ok(CallPlan::Discovery(Arc::clone(snapshot), discovery));
                 }
                 let (server, forwarded) = progressive::prepare_execute(request)?;
-                let target = snapshot.acquire_upstream(&server)?;
+                if !filter.allows_tool(&server, &forwarded.name) {
+                    return Err(not_in_profile("tool", &prefixed(&server, &forwarded.name)));
+                }
+                let target = snapshot.acquire_upstream(&server, &filter)?;
                 let key = Key::Tool(prefixed(&target.name, &forwarded.name));
                 return Ok(CallPlan::Forward(target, key, forwarded));
             }
 
             let mut request = request;
             let key = Key::Tool(request.name.to_string());
-            let route = snapshot.acquire_route(&request.name)?;
+            let (server, tool) = split_name(&request.name)?;
+            if !filter.allows_tool(server, tool) {
+                return Err(not_in_profile("tool", &request.name));
+            }
+            let route = snapshot.acquire_route(&request.name, &filter)?;
             if snapshot.progressive_active() {
                 progressive::check_direct_call(
                     snapshot,
@@ -313,6 +354,10 @@ impl State {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn not_in_profile(kind: &str, name: &str) -> ErrorData {
+    ErrorData::invalid_params(format!("{kind} not in profile {name}"), None)
 }
 
 const _: fn() = || {
