@@ -15,7 +15,7 @@ use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Disclosure;
-use crate::gateway::Gateway;
+use crate::gateway::{Gateway, Selection};
 use crate::reload::{ReloadSignal, Reloader, load_initial};
 
 pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
@@ -63,13 +63,16 @@ pub(crate) async fn run(
             .with_legacy_session_mode(false),
     );
 
-    let mcp =
-        axum::Router::new()
-            .nest_service("/mcp", service)
-            .layer(middleware::from_fn_with_state(
-                reloader.clone(),
-                sync_before_mcp,
-            ));
+    let profiles = gateway.clone();
+    let mcp = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn(move |request, next| {
+            select_profile(profiles.profile_names(), request, next)
+        }))
+        .layer(middleware::from_fn_with_state(
+            reloader.clone(),
+            sync_before_mcp,
+        ));
     let router = axum::Router::new()
         .merge(mcp)
         .route("/health", axum::routing::get(|| async { "ok" }))
@@ -117,6 +120,28 @@ async fn sync_before_mcp(
 ) -> Response {
     reloader.sync().await;
     next.run(request).await
+}
+
+async fn select_profile(profiles: Vec<String>, mut request: Request, next: Next) -> Response {
+    let Some(selection) = selection(request.uri().path(), &profiles) else {
+        let body = serde_json::json!({"error": "unknown profile", "profiles": profiles});
+        return (StatusCode::NOT_FOUND, axum::Json(body)).into_response();
+    };
+    request.extensions_mut().insert(selection);
+    next.run(request).await
+}
+
+fn selection(path: &str, profiles: &[String]) -> Option<Selection> {
+    let rest = path.strip_prefix("/mcp")?;
+    if rest.is_empty() {
+        return Some(Selection::Root);
+    }
+    let segment = rest.strip_prefix('/').filter(|seg| !seg.contains('/'))?;
+    let selection = Selection::parse(Some(segment)).ok()?;
+    match &selection {
+        Selection::Profiles(names) if !names.iter().all(|name| profiles.contains(name)) => None,
+        _ => Some(selection),
+    }
 }
 
 async fn bind(addr: std::net::SocketAddr) -> Result<tokio::net::TcpListener> {
@@ -239,6 +264,80 @@ fn token_matches(expected: &[u8], supplied: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names() -> Vec<String> {
+        vec!["analytics".into(), "sre".into()]
+    }
+
+    #[test]
+    fn selection_follows_the_path() {
+        let profiles = |names: &[&str]| {
+            Some(Selection::Profiles(
+                names.iter().map(|name| (*name).to_owned()).collect(),
+            ))
+        };
+        assert_eq!(selection("/mcp", &names()), Some(Selection::Root));
+        assert_eq!(selection("/mcp/sre", &names()), profiles(&["sre"]));
+        assert_eq!(
+            selection("/mcp/sre+analytics", &names()),
+            profiles(&["sre", "analytics"])
+        );
+
+        for path in [
+            "/mcp/unknown",
+            "/mcp/sre+unknown",
+            "/mcp/",
+            "/mcp/+",
+            "/mcp/sre+",
+            "/mcp/SRE",
+            "/mcp/%3Cscript%3E",
+            "/mcp/sre/extra",
+            "/mcp//sre",
+            "/mcpx",
+        ] {
+            assert_eq!(selection(path, &names()), None, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn middleware_inserts_selection_or_lists_profiles() {
+        let echo = |axum::Extension(selection): axum::Extension<Selection>| async move {
+            format!("{selection:?}")
+        };
+        let router = axum::Router::new()
+            .nest_service("/mcp", axum::routing::any(echo))
+            .layer(middleware::from_fn(|request, next| {
+                select_profile(names(), request, next)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, router).into_future());
+        let http = reqwest::Client::new();
+        let get = |path: &str| http.get(format!("{base}{path}")).send();
+
+        let res = get("/mcp").await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.text().await.unwrap(), "Root");
+        let res = get("/mcp/sre+analytics").await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            res.text().await.unwrap(),
+            format!(
+                "{:?}",
+                Selection::Profiles(vec!["sre".into(), "analytics".into()])
+            )
+        );
+
+        for path in ["/mcp/unknown", "/mcp/%3Cb%3E", "/mcp/sre/extra"] {
+            let res = get(path).await.unwrap();
+            assert_eq!(res.status(), 404, "{path}");
+            let body: serde_json::Value = res.json().await.unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({"error": "unknown profile", "profiles": ["analytics", "sre"]})
+            );
+        }
+    }
 
     #[test]
     fn bearer_comparison_rejects_prefix_and_empty() {

@@ -48,6 +48,10 @@ impl Gateway {
         self.state.reconcile(config, invalidated);
     }
 
+    pub(crate) fn profile_names(&self) -> Vec<String> {
+        self.state.snapshot().profiles.keys().cloned().collect()
+    }
+
     pub(crate) async fn close(&self) {
         self.state.close().await;
     }
