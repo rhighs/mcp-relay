@@ -272,3 +272,23 @@ async fn progressive_list_and_discovery_plans_hold_in_flight_guards_across_recon
 
     state.close().await;
 }
+
+#[tokio::test]
+async fn new_and_reconcile_carry_profiles() {
+    let mut initial = base_config();
+    initial
+        .profiles
+        .insert("sre".into(), vec!["keep".into(), "cred:list_*".into()]);
+    let state = State::new(&initial);
+    assert_eq!(state.snapshot().profiles, initial.profiles);
+
+    let mut edited = initial.clone();
+    edited.profiles.remove("sre");
+    edited
+        .profiles
+        .insert("analytics".into(), vec!["reconf".into()]);
+    state.reconcile(&edited, &BTreeSet::new());
+    assert_eq!(state.snapshot().profiles, edited.profiles);
+
+    state.close().await;
+}
