@@ -5,11 +5,11 @@ async fn tool_names(relay: &Relay) -> Vec<String> {
     let mut names: Vec<String> = client
         .list_all_tools()
         .await
-        .unwrap()
+        .expect("profile tools list")
         .into_iter()
         .map(|tool| tool.name.into())
         .collect();
-    client.cancel().await.unwrap();
+    client.cancel().await.expect("client closes");
     names.sort();
     names
 }
