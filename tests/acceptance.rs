@@ -42,6 +42,9 @@ mod oauth;
 #[path = "acceptance/oauth_confidential.rs"]
 mod oauth_confidential;
 
+#[path = "acceptance/profile_reload.rs"]
+mod profile_reload;
+
 #[path = "acceptance/profiles.rs"]
 mod profiles;
 
