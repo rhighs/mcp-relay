@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -27,6 +27,14 @@ pub(super) struct Snapshot {
     pub(super) timeout: Duration,
     pub(super) disclosure: Disclosure,
     pub(super) progressive: ProgressiveConfig,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "profile filtering is wired into routing by mcp-relay#3"
+        )
+    )]
+    pub(super) profiles: BTreeMap<String, Vec<String>>,
 }
 
 impl Snapshot {
@@ -115,6 +123,7 @@ impl State {
                 timeout,
                 disclosure: config.disclosure,
                 progressive: config.progressive.clone(),
+                profiles: config.profiles.clone(),
             })),
             parked: Parked::new(config.concurrency, timeout),
             shutdown: CancellationToken::new(),
@@ -254,6 +263,7 @@ impl State {
                 timeout,
                 disclosure: config.disclosure,
                 progressive: config.progressive.clone(),
+                profiles: config.profiles.clone(),
             });
         }
 

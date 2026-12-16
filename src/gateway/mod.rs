@@ -4,6 +4,14 @@ mod forward;
 mod gateway;
 mod legacy;
 mod parked;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "profile filtering is wired into routing by mcp-relay#3"
+    )
+)]
+mod profile;
 mod progressive;
 mod response;
 mod state;
