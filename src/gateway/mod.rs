@@ -13,5 +13,5 @@ mod surface;
 
 pub(crate) use forward::{RelayMeta, forwarded_meta, mirrored, send_direct};
 pub(crate) use gateway::Gateway;
-pub(crate) use profile::Selection;
+pub(crate) use profile::{Filter, Selection, glob_matches};
 pub(crate) use surface::Surface;

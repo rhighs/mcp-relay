@@ -138,6 +138,52 @@ for example `github__list_issues` and `files__list_directory`.
 > The Codex and Claude Desktop entries read the token on each start. Clients that store static
 > headers keep the token in their own config file, so keep those files private.
 
+## Profiles
+
+A profile names the servers, and optionally the tools, that one kind of job needs. Any agent that
+connects through a profile sees only that slice of the relay, so an SRE agent can get logs and DNS
+tools while an analytics agent gets product analytics.
+
+```toml
+[profiles]
+sre = ["signoz", "cloudflare:dns_*"]
+analytics = ["posthog"]
+```
+
+An entry is either a server name, which exposes all of that server's tools, or `server:glob`,
+which exposes only the tools whose names match the glob. Globs support only the `*` wildcard.
+Profile names use lowercase letters, digits, and hyphens; `health` is reserved and `+` is not
+allowed.
+
+Agents choose a profile in the URL:
+
+| URL | Exposes |
+| --- | --- |
+| `http://127.0.0.1:7811/mcp` | every server |
+| `http://127.0.0.1:7811/mcp/sre` | the `sre` profile |
+| `http://127.0.0.1:7811/mcp/sre+analytics` | the union of `sre` and `analytics` |
+
+The filter applies to tool listing and calls, prompts, resources, and progressive discovery alike.
+Manage profiles from the CLI, and pass `--profile` to connect as one:
+
+```sh
+mcp-relay profile add sre signoz 'cloudflare:dns_*'
+mcp-relay profile list
+mcp-relay profile rm sre
+mcp-relay client-config --profile sre
+mcp-relay client-config --client claude-desktop --profile sre+analytics
+mcp-relay stdio --profile sre
+mcp-relay run --profile sre signoz tools
+```
+
+`mcp-relay remove NAME` also removes the server from every profile. `mcp-relay doctor` warns
+about `server:glob` entries that match no tool on a connected server.
+
+> [!NOTE]
+> Profiles are an organizational filter, not a security boundary. Every profile shares the same
+> relay access token and upstream logins, so any client holding the token can connect to any
+> profile, or to `/mcp`.
+
 ## Progressive disclosure mode
 
 When you connect many MCP servers, flat mode sends every upstream tool schema to every agent on

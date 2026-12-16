@@ -34,8 +34,10 @@ pub(crate) async fn run(
     home: &Path,
     key_file: Option<&Path>,
     server: Option<String>,
+    profile: Option<String>,
 ) -> Result<()> {
     let config = Config::load(home).await?;
+    let (selection, filter) = crate::relay::select(&config, profile.as_deref())?;
     let mode = match server {
         None => Mode::Aggregated,
         Some(name) => {
@@ -47,6 +49,12 @@ pub(crate) async fn run(
                     "server {name} is disabled; enable it with mcp-relay config set upstreams.{name}.enabled true"
                 );
             }
+            if !filter.allows_server(&name) {
+                bail!(
+                    "server {name} is not in profile {}",
+                    profile.unwrap_or_default()
+                );
+            }
             Mode::Server(name)
         }
     };
@@ -56,8 +64,12 @@ pub(crate) async fn run(
     let token_str = std::str::from_utf8(&token).context("relay access token is not UTF-8")?;
 
     let progress = Progress::default();
-    let client =
-        connect_daemon(crate::relay::endpoint(&config), token_str, progress.clone()).await?;
+    let client = connect_daemon(
+        crate::relay::endpoint(&config, &selection),
+        token_str,
+        progress.clone(),
+    )
+    .await?;
     drop(token);
 
     client

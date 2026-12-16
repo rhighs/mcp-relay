@@ -24,7 +24,7 @@ Ops (MCP method):
   complete <prompt|template> <argument> [<prefix>]  completion/complete
 
 Body: '{\"key\":\"value\"}' or - to read stdin; flags override body keys.
-Secrets go only in the stdin body. --json and --timeout go before SERVER;
+Secrets go only in the stdin body. --json, --timeout and --profile go before SERVER;
 everything after SERVER reaches the op. A server named like an op still works.
 
 Exit codes:
@@ -50,6 +50,12 @@ pub(crate) struct RunArgs {
         help = "Client deadline, 1-86400; defaults to the relay timeout plus 5 seconds"
     )]
     pub(super) timeout: Option<u64>,
+    #[arg(
+        long,
+        value_name = "SEL",
+        help = "Profile selection, such as sre or sre+analytics; hides servers outside it"
+    )]
+    pub(super) profile: Option<String>,
     #[arg(help = "Configured server; omit to list servers")]
     pub(super) server: Option<String>,
     #[arg(
@@ -133,7 +139,7 @@ fn json_requested(args: &[String]) -> Option<Format> {
             match token.as_str() {
                 "--" => break,
                 "--json" => format = Format::Json,
-                "--timeout" | "--home" | "--vault-key-file" => {
+                "--timeout" | "--profile" | "--home" | "--vault-key-file" => {
                     tokens.next();
                 }
                 flag if flag.starts_with('-') => {}
@@ -219,6 +225,19 @@ mod tests {
         let args = line(&["--json", "--timeout", "9", "fx", "tools"]).unwrap();
         assert!(args.json);
         assert_eq!(args.timeout, Some(9));
+
+        let args = line(&[
+            "--profile",
+            "sre+analytics",
+            "fx",
+            "call",
+            "x",
+            "--profile",
+            "y",
+        ])
+        .unwrap();
+        assert_eq!(args.profile.as_deref(), Some("sre+analytics"));
+        assert_eq!(args.rest, ["call", "x", "--profile", "y"]);
     }
 
     #[test]
@@ -247,7 +266,11 @@ mod tests {
 
     #[test]
     fn json_is_detected_only_for_run_before_the_server() {
-        let cases: [(&[&str], Option<Format>); 8] = [
+        let cases: [(&[&str], Option<Format>); 9] = [
+            (
+                &["bin", "run", "--profile", "sre", "--json", "--timeout", "0"],
+                Some(Format::Json),
+            ),
             (
                 &["bin", "run", "--json", "--timeout", "0"],
                 Some(Format::Json),

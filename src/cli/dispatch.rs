@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
-use super::args::{Cli, Command, ConfigCommand, DisclosureMode, ServiceCommand};
+use super::args::{Cli, Command, ConfigCommand, DisclosureMode, ProfileCommand, ServiceCommand};
 use super::commands;
 use crate::config::{Config, Credentials, Disclosure};
 use crate::vault::Vault;
@@ -58,6 +58,9 @@ pub(crate) async fn run() -> Result<ExitCode> {
             | Command::Remove { .. }
             | Command::Config {
                 command: ConfigCommand::Set { .. }
+            }
+            | Command::Profile {
+                command: ProfileCommand::Add { .. } | ProfileCommand::Rm { .. }
             }
             | Command::Service {
                 command: ServiceCommand::Install { vault: true }
@@ -127,7 +130,10 @@ pub(crate) async fn run() -> Result<ExitCode> {
             let config = Config::load(&home).await?;
             let vault = Vault::open(&home, config.credentials, key_file).await?;
             crate::relay::health(&config, &vault).await?;
-            println!("Relay healthy: {}", crate::relay::endpoint(&config));
+            println!(
+                "Relay healthy: {}",
+                crate::relay::endpoint(&config, &crate::gateway::Selection::Root)
+            );
             if matches!(command, Command::Doctor) {
                 crate::relay::doctor(&config, &vault).await?;
             }
@@ -137,9 +143,14 @@ pub(crate) async fn run() -> Result<ExitCode> {
             ConfigCommand::Show => commands::config_show(&home).await,
             ConfigCommand::Set { key, value } => commands::config_set(&home, &key, &value).await,
         },
-        Command::ClientConfig { client } => commands::client_config(&home, key_file, client).await,
+        Command::Profile { command } => super::profile::run(&home, command).await,
+        Command::ClientConfig { client, profile } => {
+            commands::client_config(&home, key_file, client, profile.as_deref()).await
+        }
         Command::CredentialHeader => commands::credential_header(&home, key_file).await,
-        Command::Stdio { server } => crate::stdio::run(&home, key_file, server).await,
+        Command::Stdio { server, profile } => {
+            crate::stdio::run(&home, key_file, server, profile).await
+        }
     };
 
     outcome.map(|()| ExitCode::SUCCESS)

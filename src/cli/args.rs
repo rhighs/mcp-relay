@@ -87,6 +87,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ServiceCommand,
     },
+    #[command(about = "Manage profiles that narrow the servers and tools an agent sees")]
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
     #[command(about = "Inspect or toggle relay configuration settings")]
     Config {
         #[command(subcommand)]
@@ -96,6 +101,12 @@ pub(super) enum Command {
     ClientConfig {
         #[arg(long, value_enum, default_value = "codex")]
         client: ClientFormat,
+        #[arg(
+            long,
+            value_name = "SEL",
+            help = "Profile selection, such as sre or sre+analytics"
+        )]
+        profile: Option<String>,
     },
     #[command(hide = true)]
     CredentialHeader,
@@ -109,6 +120,12 @@ pub(super) enum Command {
     Stdio {
         #[arg(long)]
         server: Option<String>,
+        #[arg(
+            long,
+            value_name = "SEL",
+            help = "Profile selection, such as sre or sre+analytics"
+        )]
+        profile: Option<String>,
     },
 }
 
@@ -140,6 +157,20 @@ pub(super) enum ConfigCommand {
     Show,
     #[command(about = "Update a configuration key and save config.toml")]
     Set { key: String, value: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum ProfileCommand {
+    #[command(about = "Create a profile from servers and server:glob tool entries")]
+    Add {
+        name: String,
+        #[arg(required = true, value_name = "ENTRY")]
+        entries: Vec<String>,
+    },
+    #[command(about = "Delete a profile")]
+    Rm { name: String },
+    #[command(about = "List profiles and their entries")]
+    List,
 }
 
 #[derive(Debug, Subcommand)]

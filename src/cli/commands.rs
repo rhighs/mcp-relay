@@ -153,6 +153,7 @@ pub(super) async fn remove(home: &Path, key_file: Option<&Path>, name: String) -
     if config.upstreams.remove(&name).is_none() {
         bail!("unknown server {name}; run mcp-relay list to see configured servers");
     }
+    crate::config::strip_profile_server(&mut config.profiles, &name);
 
     let vault = Vault::open(home, config.credentials, key_file).await?;
     let _guard = vault.lock(&name, crate::storage::LOCK_WAIT).await?;
@@ -211,8 +212,10 @@ pub(super) async fn client_config(
     home: &Path,
     key_file: Option<&Path>,
     client: ClientFormat,
+    profile: Option<&str>,
 ) -> Result<()> {
     let config = Config::load(home).await?;
+    let (selection, _) = crate::relay::select(&config, profile)?;
     if config.credentials == Credentials::File && key_file.is_some() {
         bail!("--vault-key-file cannot be used when credentials are stored in {CREDENTIALS_FILE}");
     }
@@ -224,7 +227,7 @@ pub(super) async fn client_config(
     }
     command.push_str(" credential-header");
 
-    let url = endpoint(&config);
+    let url = endpoint(&config, &selection);
     match client {
         ClientFormat::Codex => {
             println!(
@@ -241,7 +244,7 @@ pub(super) async fn client_config(
             );
         }
         ClientFormat::ClaudeDesktop => {
-            let value = claude_desktop_config(&binary, home, key_file);
+            let value = claude_desktop_config(&binary, home, key_file, profile);
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         ClientFormat::Agy => {
@@ -297,13 +300,22 @@ fn quote(path: &Path) -> String {
     crate::service::quote(&path.to_string_lossy())
 }
 
-fn claude_desktop_config(binary: &Path, home: &Path, key_file: Option<&Path>) -> serde_json::Value {
+fn claude_desktop_config(
+    binary: &Path,
+    home: &Path,
+    key_file: Option<&Path>,
+    profile: Option<&str>,
+) -> serde_json::Value {
     let mut args = vec!["--home".to_owned(), home.to_string_lossy().into_owned()];
     if let Some(key) = key_file {
         args.push("--vault-key-file".to_owned());
         args.push(key.to_string_lossy().into_owned());
     }
     args.push("stdio".to_owned());
+    if let Some(profile) = profile {
+        args.push("--profile".to_owned());
+        args.push(profile.to_owned());
+    }
 
     serde_json::json!({
         "mcpServers": {
@@ -326,7 +338,7 @@ mod tests {
         let binary = Path::new("/usr/local/bin/mcp-relay");
         let home = Path::new("/tmp/relay-home");
 
-        let plain = claude_desktop_config(binary, home, None);
+        let plain = claude_desktop_config(binary, home, None, None);
         assert_eq!(
             plain["mcpServers"]["relay"]["command"],
             "/usr/local/bin/mcp-relay"
@@ -340,7 +352,7 @@ mod tests {
         assert!(!plain_text.contains("Bearer"));
         assert!(!plain_text.contains("--vault-key-file"));
 
-        let keyed = claude_desktop_config(binary, home, Some(Path::new("/tmp/relay.key")));
+        let keyed = claude_desktop_config(binary, home, Some(Path::new("/tmp/relay.key")), None);
         assert_eq!(
             keyed["mcpServers"]["relay"]["command"],
             "/usr/local/bin/mcp-relay"
@@ -358,5 +370,17 @@ mod tests {
         let keyed_text = serde_json::to_string(&keyed).unwrap();
         assert!(!keyed_text.contains("Authorization"));
         assert!(!keyed_text.contains("Bearer"));
+
+        let profiled = claude_desktop_config(binary, home, None, Some("sre+analytics"));
+        assert_eq!(
+            profiled["mcpServers"]["relay"]["args"],
+            serde_json::json!([
+                "--home",
+                "/tmp/relay-home",
+                "stdio",
+                "--profile",
+                "sre+analytics"
+            ])
+        );
     }
 }

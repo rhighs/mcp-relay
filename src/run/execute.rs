@@ -16,6 +16,7 @@ use super::ops::{self, Session};
 use super::render;
 use super::schema;
 use crate::config::Config;
+use crate::gateway::{Filter, Selection};
 use crate::vault::Vault;
 
 const DEADLINE_MARGIN_SECONDS: u64 = 5;
@@ -53,20 +54,30 @@ async fn execute(
     format: Format,
 ) -> Result<Exit, Failure> {
     let config = Config::load(home).await.map_err(internal)?;
+    let (selection, filter) = crate::relay::select(&config, args.profile.as_deref())
+        .map_err(|err| usage(format!("{err:#}")))?;
 
     let Some(server) = args.server else {
-        servers(&config, format);
+        servers(&config, &filter, format);
         return Ok(Exit::Success);
     };
 
-    let Some(upstream) = config.upstreams.get(&server) else {
+    let visible = config
+        .upstreams
+        .get(&server)
+        .filter(|_| filter.allows_server(&server));
+    let Some(upstream) = visible else {
         if Op::has_subcommand(&server) {
             return Err(usage(format!(
                 "unknown server {server}; name a server before the op"
             )));
         }
 
-        let names = config.upstreams.keys().map(String::as_str);
+        let names = config
+            .upstreams
+            .keys()
+            .filter(|name| filter.allows_server(name))
+            .map(String::as_str);
         return Err(ops::unknown("server", &server, names));
     };
     if !upstream.is_enabled() {
@@ -85,14 +96,17 @@ async fn execute(
     };
 
     let timeout = args.timeout.map(Duration::from_secs);
-    invoke(home, key_file, &config, &server, op, format, timeout).await
+    let vault = Vault::open(home, config.credentials, key_file)
+        .await
+        .map_err(internal)?;
+    invoke(&vault, &config, &selection, &server, op, format, timeout).await
 }
 
-fn servers(config: &Config, format: Format) {
+fn servers(config: &Config, filter: &Filter, format: Format) {
     let servers: Vec<(&str, &str)> = config
         .upstreams
         .iter()
-        .filter(|(_, upstream)| upstream.is_enabled())
+        .filter(|(name, upstream)| upstream.is_enabled() && filter.allows_server(name))
         .map(|(name, upstream)| (name.as_str(), upstream.kind()))
         .collect();
 
@@ -111,18 +125,15 @@ fn servers(config: &Config, format: Format) {
 }
 
 async fn invoke(
-    home: &Path,
-    key_file: Option<&Path>,
+    vault: &Vault,
     config: &Config,
+    selection: &Selection,
     server: &str,
     op: Option<Op>,
     format: Format,
     timeout: Option<Duration>,
 ) -> Result<Exit, Failure> {
-    let vault = Vault::open(home, config.credentials, key_file)
-        .await
-        .map_err(internal)?;
-    let Some(token) = crate::relay::read_access_token(&vault)
+    let Some(token) = crate::relay::read_access_token(vault)
         .await
         .map_err(internal)?
     else {
@@ -143,7 +154,7 @@ async fn invoke(
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
 
-    let endpoint = crate::relay::endpoint(config);
+    let endpoint = crate::relay::endpoint(config, selection);
     let client = race(
         interrupt.as_mut(),
         deadline,
