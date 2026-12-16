@@ -45,6 +45,9 @@ mod oauth_confidential;
 #[path = "acceptance/profiles.rs"]
 mod profiles;
 
+#[path = "acceptance/profiles_cli.rs"]
+mod profiles_cli;
+
 #[path = "acceptance/profiles_routing.rs"]
 mod profiles_routing;
 

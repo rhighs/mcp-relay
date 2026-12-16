@@ -16,6 +16,12 @@ pub(crate) fn parse_entry(entry: &str) -> Result<(&str, Option<&str>)> {
     Ok((server, Some(glob)))
 }
 
+pub(crate) fn strip_server(profiles: &mut BTreeMap<String, Vec<String>>, server: &str) {
+    for entries in profiles.values_mut() {
+        entries.retain(|entry| entry.split(':').next() != Some(server));
+    }
+}
+
 pub(crate) fn validate(
     profiles: &BTreeMap<String, Vec<String>>,
     upstreams: &BTreeMap<String, Upstream>,
@@ -114,6 +120,19 @@ mod tests {
         assert!(rejection(&config(&[("relay-access", &["signoz"])])).contains("reserved"));
         assert!(rejection(&config(&[("sre", &["cloudflare:"])])).contains("non-empty"));
         assert!(rejection(&config(&[("sre", &["cloudflare:a b"])])).contains("whitespace"));
+    }
+
+    #[test]
+    fn strip_server_drops_bare_and_glob_entries() {
+        let mut cfg = config(&[
+            ("sre", &["signoz", "cloudflare:dns_*", "signoz:query_*"]),
+            ("ops", &["signoz:logs"]),
+        ]);
+        strip_server(&mut cfg.profiles, "signoz");
+        assert_eq!(cfg.profiles["sre"], vec!["cloudflare:dns_*".to_string()]);
+        assert!(cfg.profiles["ops"].is_empty());
+        strip_server(&mut cfg.profiles, "cloud");
+        assert_eq!(cfg.profiles["sre"], vec!["cloudflare:dns_*".to_string()]);
     }
 
     #[tokio::test]

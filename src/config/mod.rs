@@ -14,7 +14,9 @@ pub(crate) use http::{
     merge_headers, validate_header_name, validate_header_value, validate_headers,
     validate_oauth_endpoint,
 };
-pub(crate) use profile::parse_entry as parse_profile_entry;
+pub(crate) use profile::{
+    parse_entry as parse_profile_entry, strip_server as strip_profile_server,
+};
 pub(crate) use progressive::{
     DESCRIBE_TOOL, Disclosure, LIST_SERVERS_TOOL, MAX_SEARCH_LIMIT, ProgressiveConfig,
     UpstreamDisclosure, default_true, is_true,

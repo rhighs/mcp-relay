@@ -7,6 +7,7 @@ use rmcp::service::ClientInitializeError;
 use zeroize::Zeroizing;
 
 use crate::config::{Auth, Config, Upstream};
+use crate::gateway::{Filter, Selection, glob_matches};
 use crate::vault::Vault;
 
 pub(crate) const ACCESS_NAME: &str = "relay-access";
@@ -35,8 +36,17 @@ fn base_url(config: &Config) -> String {
     format!("http://{address}")
 }
 
-pub(crate) fn endpoint(config: &Config) -> String {
-    format!("{}/mcp", base_url(config))
+pub(crate) fn endpoint(config: &Config, selection: &Selection) -> String {
+    match selection {
+        Selection::Root => format!("{}/mcp", base_url(config)),
+        Selection::Profiles(names) => format!("{}/mcp/{}", base_url(config), names.join("+")),
+    }
+}
+
+pub(crate) fn select(config: &Config, profile: Option<&str>) -> Result<(Selection, Filter)> {
+    let selection = Selection::parse(profile)?;
+    let filter = selection.resolve(&config.profiles)?;
+    Ok((selection, filter))
 }
 
 pub(crate) async fn health(config: &Config, vault: &Vault) -> Result<()> {
@@ -56,9 +66,33 @@ pub(crate) async fn health(config: &Config, vault: &Vault) -> Result<()> {
     Ok(())
 }
 
+fn profile_globs(config: &Config) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut globs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (profile, entries) in &config.profiles {
+        for entry in entries {
+            if let Some((server, glob)) = entry.split_once(':') {
+                globs
+                    .entry(server.to_owned())
+                    .or_default()
+                    .push((profile.clone(), glob.to_owned()));
+            }
+        }
+    }
+    globs
+}
+
+fn unmatched_globs(server: &str, globs: &[(String, String)], tools: &[String]) -> Vec<String> {
+    globs
+        .iter()
+        .filter(|(_, glob)| !tools.iter().any(|tool| glob_matches(glob, tool)))
+        .map(|(profile, glob)| format!("profile {profile} entry {server}:{glob} matches no tool"))
+        .collect()
+}
+
 pub(crate) async fn doctor(config: &Config, vault: &Vault) -> Result<()> {
     let mut checks = tokio::task::JoinSet::new();
     let mut disabled = Vec::new();
+    let mut globs = profile_globs(config);
 
     for (name, upstream) in &config.upstreams {
         if !upstream.is_enabled() {
@@ -68,6 +102,7 @@ pub(crate) async fn doctor(config: &Config, vault: &Vault) -> Result<()> {
         let name = name.clone();
         let upstream = upstream.clone();
         let vault = vault.clone();
+        let globs = globs.remove(&name).unwrap_or_default();
 
         checks.spawn(async move {
             let outcome = tokio::time::timeout(
@@ -83,8 +118,22 @@ pub(crate) async fn doctor(config: &Config, vault: &Vault) -> Result<()> {
 
             let diagnosis = match outcome {
                 Ok(Ok(client)) => {
+                    let warnings = if globs.is_empty() {
+                        Vec::new()
+                    } else {
+                        let listed =
+                            tokio::time::timeout(HEALTH_TIMEOUT, client.list_all_tools()).await;
+                        match listed {
+                            Ok(Ok(tools)) => {
+                                let names: Vec<String> =
+                                    tools.into_iter().map(|tool| tool.name.into()).collect();
+                                unmatched_globs(&name, &globs, &names)
+                            }
+                            _ => vec!["could not list tools to check profile globs".to_owned()],
+                        }
+                    };
                     let _ = client.cancel().await;
-                    Ok(())
+                    Ok(warnings)
                 }
                 Ok(Err(error)) => Err(diagnose(&name, &upstream, &error)),
                 Err(_) => Err("timed out connecting to upstream".to_owned()),
@@ -107,7 +156,12 @@ pub(crate) async fn doctor(config: &Config, vault: &Vault) -> Result<()> {
     let mut failed = false;
     for (name, diagnosis) in results {
         match diagnosis {
-            Ok(()) => println!("{name:20} connected"),
+            Ok(warnings) => {
+                println!("{name:20} connected");
+                for warning in warnings {
+                    eprintln!("warning: {name}: {warning}");
+                }
+            }
             Err(reason) => {
                 eprintln!("{name:20} {reason}");
                 failed = true;
@@ -175,13 +229,58 @@ mod tests {
             listen: "0.0.0.0:7811".parse().unwrap(),
             ..Config::default()
         };
-        assert_eq!(endpoint(&v4), "http://127.0.0.1:7811/mcp");
+        assert_eq!(endpoint(&v4, &Selection::Root), "http://127.0.0.1:7811/mcp");
 
         let v6 = Config {
             listen: "[::]:7811".parse().unwrap(),
             ..Config::default()
         };
-        assert_eq!(endpoint(&v6), "http://[::1]:7811/mcp");
+        assert_eq!(endpoint(&v6, &Selection::Root), "http://[::1]:7811/mcp");
+    }
+
+    #[test]
+    fn endpoint_and_select_carry_profile_selections() {
+        let cfg = Config {
+            listen: "127.0.0.1:7811".parse().unwrap(),
+            profiles: BTreeMap::from([
+                ("sre".into(), Vec::new()),
+                ("analytics".into(), Vec::new()),
+            ]),
+            ..Config::default()
+        };
+        let (sel, filter) = select(&cfg, None).unwrap();
+        assert_eq!(endpoint(&cfg, &sel), "http://127.0.0.1:7811/mcp");
+        assert_eq!(filter, Filter::All);
+        let (sel, _) = select(&cfg, Some("sre")).unwrap();
+        assert_eq!(endpoint(&cfg, &sel), "http://127.0.0.1:7811/mcp/sre");
+        let (sel, _) = select(&cfg, Some("sre+analytics")).unwrap();
+        assert_eq!(
+            endpoint(&cfg, &sel),
+            "http://127.0.0.1:7811/mcp/sre+analytics"
+        );
+        let err = select(&cfg, Some("ops")).unwrap_err().to_string();
+        assert!(err.contains("analytics, sre"), "{err}");
+    }
+
+    #[test]
+    fn profile_globs_report_entries_matching_no_tool() {
+        let cfg = Config {
+            profiles: BTreeMap::from([
+                (
+                    "sre".into(),
+                    vec!["signoz".into(), "cloudflare:dns_*".into()],
+                ),
+                ("ops".into(), vec!["cloudflare:zone_*".into()]),
+            ]),
+            ..Config::default()
+        };
+        let globs = profile_globs(&cfg);
+        assert_eq!(globs.keys().collect::<Vec<_>>(), ["cloudflare"]);
+        let tools = vec!["dns_list".to_owned(), "workers_list".to_owned()];
+        assert_eq!(
+            unmatched_globs("cloudflare", &globs["cloudflare"], &tools),
+            ["profile ops entry cloudflare:zone_* matches no tool"]
+        );
     }
 
     #[test]
